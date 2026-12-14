@@ -1152,154 +1152,29 @@ func (s *ServerService) GetDb() ([]byte, error) {
 }
 
 func (s *ServerService) ImportDB(file multipart.File) error {
-	// Check if the file is a SQLite database
-	isValidDb, err := database.IsSQLiteDB(file)
+	databaseImportMu.Lock()
+	defer databaseImportMu.Unlock()
+
+	dbPath := config.GetDBPath()
+	tempPath, err := stageDatabaseImport(file, dbPath)
 	if err != nil {
-		return common.NewErrorf("Error checking db file format: %v", err)
+		return err
 	}
-	if !isValidDb {
-		return common.NewError("Invalid db file format")
-	}
+	defer os.Remove(tempPath)
 
-	// Reset the file reader to the beginning
-	_, err = file.Seek(0, 0)
+	fallbackPath, err := replaceDatabase(tempPath, dbPath, nil)
 	if err != nil {
-		return common.NewErrorf("Error resetting file reader: %v", err)
-	}
-
-	// Save the file as a temporary file
-	tempPath := fmt.Sprintf("%s.temp", config.GetDBPath())
-
-	// Remove the existing temporary file (if any)
-	if _, err := os.Stat(tempPath); err == nil {
-		if errRemove := os.Remove(tempPath); errRemove != nil {
-			return common.NewErrorf("Error removing existing temporary db file: %v", errRemove)
-		}
-	}
-
-	// Create the temporary file
-	tempFile, err := os.Create(tempPath)
-	if err != nil {
-		return common.NewErrorf("Error creating temporary db file: %v", err)
-	}
-
-	// Robust deferred cleanup for the temporary file
-	defer func() {
-		if tempFile != nil {
-			if cerr := tempFile.Close(); cerr != nil {
-				logger.Warningf("Warning: failed to close temp file: %v", cerr)
-			}
-		}
-		if _, err := os.Stat(tempPath); err == nil {
-			if rerr := os.Remove(tempPath); rerr != nil {
-				logger.Warningf("Warning: failed to remove temp file: %v", rerr)
-			}
-		}
-	}()
-
-	// Save uploaded file to temporary file
-	if _, err = io.Copy(tempFile, file); err != nil {
-		return common.NewErrorf("Error saving db: %v", err)
-	}
-
-	// Close temp file before opening via sqlite
-	if err = tempFile.Close(); err != nil {
-		return common.NewErrorf("Error closing temporary db file: %v", err)
-	}
-	tempFile = nil
-
-	// Validate integrity (no migrations / side effects)
-	if err = database.ValidateSQLiteDB(tempPath); err != nil {
-		return common.NewErrorf("Invalid or corrupt db file: %v", err)
-	}
-
-	// Stop Xray (ignore error but log)
-	if errStop := s.StopXrayService(); errStop != nil {
-		logger.Warningf("Failed to stop Xray before DB import: %v", errStop)
-	}
-
-	// Close existing DB to release file locks (especially on Windows)
-	if errClose := database.CloseDB(); errClose != nil {
-		logger.Warningf("Failed to close existing DB before replacement: %v", errClose)
-	}
-
-	// Backup the current database for fallback
-	fallbackPath := fmt.Sprintf("%s.backup", config.GetDBPath())
-
-	// Remove the existing fallback file (if any)
-	if _, err := os.Stat(fallbackPath); err == nil {
-		if errRemove := os.Remove(fallbackPath); errRemove != nil {
-			return common.NewErrorf("Error removing existing fallback db file: %v", errRemove)
-		}
-	}
-
-	// Move the current database to the fallback location
-	if err = os.Rename(config.GetDBPath(), fallbackPath); err != nil {
-		return common.NewErrorf("Error backing up current db file: %v", err)
-	}
-	// The -wal/-shm sidecars are named after the PATH, so they do not travel with
-	// the rename above and would end up paired with the IMPORTED database. A WAL
-	// from a different database is a corruption path. CloseDB normally removes
-	// them, but its error is only logged, so this is the belt to that braces.
-	database.RemoveSidecars(config.GetDBPath())
-
-	// Only delete the pre-import copy after a successful open. If restore of
-	// the fallback fails, this file is the last good database.
-	dropFallback := false
-	defer func() {
-		if !dropFallback {
-			return
-		}
-		if _, err := os.Stat(fallbackPath); err == nil {
-			if rerr := os.Remove(fallbackPath); rerr != nil {
-				logger.Warningf("Warning: failed to remove fallback file: %v", rerr)
-			}
-		}
-	}()
-
-	// Move temp to DB path
-	if err = os.Rename(tempPath, config.GetDBPath()); err != nil {
-		if errRename := restoreDBFallback(fallbackPath, config.GetDBPath()); errRename != nil {
-			return common.NewErrorf("Error moving db file and restoring fallback: %v", errRename)
-		}
-		return common.NewErrorf("Error moving db file: %v", err)
-	}
-
-	// Open & migrate new DB
-	if err = database.InitDB(config.GetDBPath()); err != nil {
-		_ = database.CloseDB()
-		if errRename := restoreDBFallback(fallbackPath, config.GetDBPath()); errRename != nil {
-			return common.NewErrorf("Error migrating db and restoring fallback: %v", errRename)
-		}
-		if errReinit := database.InitDB(config.GetDBPath()); errReinit != nil {
-			logger.Errorf("import: restored fallback but re-init failed: %v", errReinit)
-		}
-		return common.NewErrorf("Error migrating db: %v", err)
+		return err
 	}
 
 	s.inboundService.MigrateDB()
-
-	// Regenerate L2TP/PPTP on-disk configs from the imported DB and restart services
 	s.l2tpService.InitL2tp()
 	s.pptpService.InitPptp()
-
-	// Start Xray
-	if err = s.RestartXrayService(); err != nil {
-		dropFallback = true
-		return common.NewErrorf("Imported DB but failed to start Xray: %v", err)
+	if err := s.RestartXrayService(); err != nil {
+		return fmt.Errorf("imported database but failed to start Xray (previous database kept at %s): %w", fallbackPath, err)
 	}
-
-	dropFallback = true
+	removeImportBackup(fallbackPath)
 	return nil
-}
-
-// restoreDBFallback puts the pre-import database back at dest. The imported
-// file is removed first so the rename works on Windows (os.Rename will not
-// overwrite an existing file there).
-func restoreDBFallback(fallbackPath, dest string) error {
-	_ = os.Remove(dest)
-	database.RemoveSidecars(dest)
-	return os.Rename(fallbackPath, dest)
 }
 
 // IsValidGeofileName validates that the filename is safe for geofile operations.

@@ -408,13 +408,18 @@ func (s *ServerService) UpdatePanel() error {
 // Replacing a running ELF via rename is safe on Linux: the live process keeps the
 // old (now-unlinked) inode, and the next start execs the new file.
 func installPanelBinary(staged, exe string) error {
+	defer os.Remove(staged)
+	databaseImportMu.Lock()
+	defer databaseImportMu.Unlock()
+
 	setUpdateProgress(updatePhaseInstalling, 99)
 	// Drop the cancel hook: a nil hook is what makes CancelPanelUpdate refuse from
 	// here on.
 	setPanelUpdateCancel(nil)
 	panelUpdateSpeed.Store(0)
-	// Best-effort DB snapshot before the new binary can migrate it.
-	backupPanelDB()
+	if _, err := backupPanelDB(); err != nil {
+		return fmt.Errorf("update aborted before replacing the binary: %w", err)
+	}
 
 	// Keep a copy of the current binary next to it so a bad update can be rolled
 	// back manually (mv vpn-ui.bak vpn-ui): once renamed, the old inode is gone.
@@ -425,7 +430,6 @@ func installPanelBinary(staged, exe string) error {
 	}
 
 	if err := os.Rename(staged, exe); err != nil {
-		_ = os.Remove(staged)
 		return fmt.Errorf("replacing binary failed: %w", err)
 	}
 	logger.Infof("panel update: installed new binary at %s, restarting", exe)
@@ -582,29 +586,35 @@ func IsCompatibleBinary(path string) bool {
 	return true
 }
 
-// backupPanelDB copies the SQLite DB (and its WAL/SHM sidecars) next to it with a
-// versioned name. Best-effort — a failed snapshot must not block the update.
-func backupPanelDB() {
-	db := config.GetDBPath()
-	if _, err := os.Stat(db); err != nil {
-		return
+// backupPanelDB persists a standalone SQLite snapshot before an in-panel update.
+func backupPanelDB() (string, error) {
+	dir := filepath.Join(filepath.Dir(config.GetDBPath()), "backups")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("creating database backup directory: %w", err)
 	}
-	dir := filepath.Join(filepath.Dir(db), "backups")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return
-	}
-	base := fmt.Sprintf("wild-panel_%s.db", config.GetVersion())
-	dst := filepath.Join(dir, base)
 	data, err := database.ExportSnapshot()
 	if err != nil {
-		logger.Warning("panel update: DB backup failed:", err)
-		return
+		return "", fmt.Errorf("taking database snapshot: %w", err)
 	}
-	if err := os.WriteFile(dst, data, 0o644); err != nil {
-		logger.Warning("panel update: DB backup write failed:", err)
-		return
+	backup, err := os.CreateTemp(dir, fmt.Sprintf("wild-panel_%s_%s_*.db", config.GetVersion(), time.Now().Format("20060102-150405")))
+	if err != nil {
+		return "", fmt.Errorf("creating database backup: %w", err)
+	}
+	dst := backup.Name()
+	_, err = backup.Write(data)
+	if err == nil {
+		err = backup.Sync()
+	}
+	if err := errors.Join(err, backup.Close()); err != nil {
+		_ = os.Remove(dst)
+		return "", fmt.Errorf("writing database backup: %w", err)
+	}
+	if err := database.ValidateSQLiteDB(dst); err != nil {
+		_ = os.Remove(dst)
+		return "", fmt.Errorf("validating database backup: %w", err)
 	}
 	logger.Infof("panel update: backed up DB -> %s", dst)
+	return dst, nil
 }
 
 func CopyFile(src, dst string) error {
@@ -617,9 +627,11 @@ func CopyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	defer out.Close()
 	_, err = io.Copy(out, in)
-	return err
+	if err == nil {
+		err = out.Sync()
+	}
+	return errors.Join(err, out.Close())
 }
 
 // restartPanel brings the new binary online. Under systemd (the deploy.sh setup)

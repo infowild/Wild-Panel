@@ -94,11 +94,13 @@ if [[ "${SKIP_CORE:-0}" != "1" ]]; then
 fi
 
 # 2. Static VPN daemon bundle (built in Docker/Alpine — pinned + slow, so cached).
-#    The cache is keyed on the artifacts themselves: every bundle added since the
-#    original build is named here, so a checkout that predates one still picks it
-#    up instead of quietly shipping a binary that is missing a whole protocol.
-#    Each entry is either a .tgz relocatable tree or a flat binary, by its own name.
+#    Reuse only a complete bundle built from these recipes and this telemt checkout.
 BUNDLE_ARTIFACTS=(
+    xl2tpd xl2tpd-control
+    openvpn
+    pptpd pptpctrl
+    pppd-bundle.tgz
+    ocserv ocserv-worker
     libreswan-bundle.tgz     # IPsec, ALL_ALGS / MODP1024
     accel-ppp-bundle.tgz     # SSTP server
     strongswan-bundle.tgz    # IKEv2
@@ -109,20 +111,46 @@ BUNDLE_ARTIFACTS=(
     sstpc-bundle.tgz         # SSTP client (a tree: sstpc needs a dlopen'd OpenSSL provider)
     sstp-pppd-plugin.so      # and the pppd plugin it cannot handshake without
 )
-bundle_stale=0
-if ! compgen -G "backend/bin/$ARCH/*" > /dev/null 2>&1; then
-    bundle_stale=1
-else
+case "$ARCH" in
+amd64|arm64)
+    bundle_dir="backend/bin/$ARCH"
+    bundle_stamp="$bundle_dir/.bundle-source"
+    # Dirty source is allowed for local development, but a bundle built from it
+    # must never satisfy a later build of the clean commit.
+    telemt_commit="$(git -C third_party/telemt rev-parse --verify HEAD)"
+    telemt_status="$(git -C third_party/telemt status --porcelain --untracked-files=normal)"
+    recipe_digest="$(git hash-object build.sh build/lib/log.sh build/backend/*.sh)"
+    bundle_source="${telemt_commit}"$'\n'"${recipe_digest}"
+    bundle_stale=0
+    if [[ -n "$telemt_status" || ! -f "$bundle_stamp" || "$(cat "$bundle_stamp")" != "$bundle_source" ]]; then
+        bundle_stale=1
+    fi
     for a in "${BUNDLE_ARTIFACTS[@]}"; do
-        [[ -f "backend/bin/$ARCH/$a" ]] || { bundle_stale=1; info "bundle artifact missing: $a"; }
+        [[ -s "$bundle_dir/$a" ]] || { bundle_stale=1; info "bundle artifact missing: $a"; }
     done
-fi
-if (( bundle_stale )); then
-    step "VPN daemon bundle"
-    bash build/backend/build.sh "$ARCH"
-else
-    ok "VPN daemon bundle already present — skipping"
-fi
+    if (( bundle_stale )); then
+        step "VPN daemon bundle"
+        rm -f -- "$bundle_stamp"
+        # Remove the known outputs so a missing build output cannot pass the
+        # completeness check by borrowing a file from an earlier build.
+        for a in "${BUNDLE_ARTIFACTS[@]}"; do
+            rm -f -- "$bundle_dir/$a"
+        done
+        bash build/backend/build.sh "$ARCH"
+        for a in "${BUNDLE_ARTIFACTS[@]}"; do
+            [[ -s "$bundle_dir/$a" ]] || { err "bundle build did not produce $a"; exit 1; }
+        done
+        if [[ -z "$telemt_status" ]]; then
+            printf '%s\n' "$bundle_source" > "$bundle_stamp"
+        fi
+    else
+        ok "VPN daemon bundle already present — skipping"
+    fi
+    ;;
+*)
+    warn "No daemon bundle for '$ARCH' (unsupported) — skipping"
+    ;;
+esac
 
 # 3. Panel binary (cgo required for sqlite). Output goes to build/out/.
 OUT_DIR="$REPO_ROOT/build/out"

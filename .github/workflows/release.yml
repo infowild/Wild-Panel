@@ -94,15 +94,20 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential gcc libc6-dev pkg-config
 
+      - name: Identify pinned bundle sources
+        id: bundles
+        run: |
+          set -euo pipefail
+          echo "xray=$(git rev-parse HEAD:third_party/Xray-core)" >> "$GITHUB_OUTPUT"
+          echo "telemt=$(git rev-parse HEAD:third_party/telemt)" >> "$GITHUB_OUTPUT"
+
       - name: Cache VPN daemon bundle + Xray core embeds
         uses: actions/cache@v4
         with:
           path: |
             backend/bin
             corebundle/core
-          key: embeds-amd64-${{ hashFiles('build/backend/**', 'build/core/**', '.gitmodules') }}
-          restore-keys: |
-            embeds-amd64-
+          key: embeds-amd64-${{ steps.bundles.outputs.xray }}-${{ steps.bundles.outputs.telemt }}-${{ hashFiles('build.sh', 'build/backend/**', 'build/core/**', 'build/lib/**', '.gitmodules') }}
 
       # go:embed config/version is baked in at compile time — must match the tag or
       # in-panel updates succeed but the UI still shows the old version (v2.0.5 bug).
@@ -142,6 +147,7 @@ jobs:
           set -euo pipefail
           chmod +x build.sh build/core/build.sh build/backend/build.sh || true
           ./build.sh
+          WILDPANEL_REQUIRE_CORE_BUNDLE=1 go test ./web/service -run '^TestWgcXrayConfig$' -count=1
           test -x build/out/wild-panel-amd64
           ls -lh build/out/wild-panel-amd64
           # Sanity: ELF amd64

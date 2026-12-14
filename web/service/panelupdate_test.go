@@ -13,7 +13,64 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mhsanaei/3x-ui/v2/config"
+	"github.com/mhsanaei/3x-ui/v2/database"
 )
+
+func TestPanelUpdateRequiresDatabaseBackupBeforeSwap(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WILDPANEL_DB_FOLDER", dir)
+	resetUpdateStateForTest()
+	t.Cleanup(resetUpdateStateForTest)
+	if err := database.InitDB(config.GetDBPath()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.CloseDB() })
+	backupDir := filepath.Join(dir, "backups")
+	exe := filepath.Join(dir, "panel")
+	staged := exe + ".new"
+	for path, contents := range map[string]string{backupDir: "blocks backup directory", exe: "running", staged: "update"} {
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := installPanelBinary(staged, exe); err == nil || !strings.Contains(err.Error(), "creating database backup directory") {
+		t.Fatalf("update should fail on backup directory error: %v", err)
+	}
+	if data, err := os.ReadFile(exe); err != nil || string(data) != "running" {
+		t.Fatalf("installed binary changed after failed backup: %q, %v", data, err)
+	}
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Fatalf("failed update left its staged file: %v", err)
+	}
+}
+
+func TestPanelUpdateBackupsKeepDistinctValidSnapshots(t *testing.T) {
+	t.Setenv("WILDPANEL_DB_FOLDER", t.TempDir())
+	if err := database.InitDB(config.GetDBPath()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.CloseDB() })
+	upsertSetting(t, database.GetDB(), "subTitle", "first")
+	first, err := backupPanelDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	upsertSetting(t, database.GetDB(), "subTitle", "second")
+	second, err := backupPanelDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == second {
+		t.Fatal("second backup replaced the first")
+	}
+	for path, want := range map[string]string{first: "first", second: "second"} {
+		if got, err := database.GetSettingValue(path, "subTitle"); err != nil || got != want {
+			t.Errorf("snapshot setting = %q, %v, want %q", got, err, want)
+		}
+	}
+}
 
 // resetUpdateStateForTest clears the package-level update state between cases.
 func resetUpdateStateForTest() {

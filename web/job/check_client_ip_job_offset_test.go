@@ -48,7 +48,10 @@ func scan(t *testing.T, path string, offset int64) (int, int64) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	observed, next := scanAccessLog(f, offset)
+	observed, next, err := scanAccessLog(f, offset)
+	if err != nil {
+		t.Fatal(err)
+	}
 	n := 0
 	for _, ips := range observed {
 		n += len(ips)

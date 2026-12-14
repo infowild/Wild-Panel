@@ -12,6 +12,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/mhsanaei/3x-ui/v2/config"
 	"github.com/mhsanaei/3x-ui/v2/database/model"
@@ -23,14 +24,14 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-var db *gorm.DB
+var activeDB atomic.Pointer[gorm.DB]
 
 const (
 	defaultUsername = "admin"
 	defaultPassword = "admin"
 )
 
-func initModels() error {
+func initModels(db *gorm.DB) error {
 	models := []any{
 		&model.User{},
 		&model.Inbound{},
@@ -61,7 +62,7 @@ func initModels() error {
 // they keep matching the code after a slug rename. WireGuard (C) was originally stored as
 // "wgvpn"; it is now "wg-c". Best-effort: a failure just leaves the row untouched (the
 // inbound would then be unmanaged until re-created), so it never blocks startup.
-func migrateProtocolSlugs() {
+func migrateProtocolSlugs(db *gorm.DB) {
 	renames := map[string]string{"wgvpn": "wg-c"}
 	for old, cur := range renames {
 		if err := db.Model(&model.Inbound{}).Where("protocol = ?", old).Update("protocol", cur).Error; err != nil {
@@ -71,12 +72,7 @@ func migrateProtocolSlugs() {
 }
 
 // initUser creates a default admin user if the users table is empty.
-func initUser() error {
-	empty, err := isTableEmpty("users")
-	if err != nil {
-		log.Printf("Error checking if users table is empty: %v", err)
-		return err
-	}
+func initUser(db *gorm.DB, empty bool) error {
 	if empty {
 		hashedPassword, err := crypto.HashPasswordAsBcrypt(defaultPassword)
 
@@ -106,7 +102,7 @@ func initUser() error {
 //
 // Guarded on there being no super admin at all, which makes it idempotent and
 // stops it from re-promoting an account a super admin later demoted on purpose.
-func migrateSuperAdmin() {
+func migrateSuperAdmin(db *gorm.DB) {
 	var supers int64
 	if err := db.Model(&model.User{}).Where("is_super_admin = ?", true).Count(&supers).Error; err != nil {
 		log.Printf("super-admin migration skipped: %v", err)
@@ -137,7 +133,7 @@ func migrateSuperAdmin() {
 // secret is now the super admin's live second factor, and GetAllSetting serves the
 // whole settings table to any admin holding accessPanelSettings, so leaving it
 // would hand a sub-admin the super admin's TOTP.
-func migrateGlobalTwoFactor() {
+func migrateGlobalTwoFactor(db *gorm.DB) {
 	var enable, token model.Setting
 	if err := db.Where("key = ?", "twoFactorEnable").First(&enable).Error; err != nil {
 		return // never configured
@@ -183,7 +179,7 @@ func migrateGlobalTwoFactor() {
 // row carried the single admin's id. Any row with user_id=0 (or pointing at a user
 // that no longer exists) would render in nobody's list once a second admin exists,
 // so it is adopted by the super admin rather than being silently orphaned.
-func migrateInboundOwners() {
+func migrateInboundOwners(db *gorm.DB) {
 	super := &model.User{}
 	if err := db.Model(&model.User{}).Where("is_super_admin = ?", true).Order("id asc").First(super).Error; err != nil {
 		return
@@ -220,8 +216,8 @@ func migrateInboundOwners() {
 //
 // Guarded on the table being empty rather than per-row, so a super admin who later
 // REVOKES an inbound does not have it silently granted back on the next restart.
-func migrateInboundAccess() {
-	empty, err := isTableEmpty("inbound_accesses")
+func migrateInboundAccess(db *gorm.DB) {
+	empty, err := isTableEmpty(db, "inbound_accesses")
 	if err != nil || !empty {
 		return
 	}
@@ -254,8 +250,8 @@ func migrateInboundAccess() {
 }
 
 // runSeeders migrates user passwords to bcrypt and records seeder execution to prevent re-running.
-func runSeeders(isUsersEmpty bool) error {
-	empty, err := isTableEmpty("history_of_seeders")
+func runSeeders(db *gorm.DB, isUsersEmpty bool) error {
+	empty, err := isTableEmpty(db, "history_of_seeders")
 	if err != nil {
 		log.Printf("Error checking if users table is empty: %v", err)
 		return err
@@ -294,7 +290,7 @@ func runSeeders(isUsersEmpty bool) error {
 }
 
 // isTableEmpty returns true if the named table contains zero rows.
-func isTableEmpty(tableName string) (bool, error) {
+func isTableEmpty(db *gorm.DB, tableName string) (bool, error) {
 	var count int64
 	err := db.Table(tableName).Count(&count).Error
 	return count == 0, err
@@ -381,8 +377,14 @@ func copyFile(src, dst string) error {
 }
 
 func InitDB(dbPath string) error {
+	return InitDBWith(dbPath, nil)
+}
+
+// InitDBWith applies import-specific changes before publishing the connection.
+// The previous handle stays visible to callers if migration or preparation fails.
+func InitDBWith(dbPath string, prepare func(*gorm.DB) error) (err error) {
 	dir := path.Dir(dbPath)
-	err := os.MkdirAll(dir, fs.ModePerm)
+	err = os.MkdirAll(dir, fs.ModePerm)
 	if err != nil {
 		return err
 	}
@@ -400,32 +402,48 @@ func InitDB(dbPath string) error {
 	c := &gorm.Config{
 		Logger: gormLogger,
 	}
-	db, err = gorm.Open(sqlite.Open(dbPath+sqliteDSNParams), c)
+	db, err := gorm.Open(sqlite.Open(dbPath+sqliteDSNParams), c)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			if sqlDB, dbErr := db.DB(); dbErr == nil {
+				err = errors.Join(err, sqlDB.Close())
+			}
+		}
+	}()
+
+	if err := initModels(db); err != nil {
+		return err
+	}
+
+	migrateProtocolSlugs(db)
+
+	isUsersEmpty, err := isTableEmpty(db, "users")
 	if err != nil {
 		return err
 	}
 
-	if err := initModels(); err != nil {
-		return err
-	}
-
-	migrateProtocolSlugs()
-
-	isUsersEmpty, err := isTableEmpty("users")
-	if err != nil {
-		return err
-	}
-
-	if err := initUser(); err != nil {
+	if err := initUser(db, isUsersEmpty); err != nil {
 		return err
 	}
 	// Order matters: promote a super admin before adopting inbounds, since the
 	// adoption needs an owner to assign them to.
-	migrateSuperAdmin()
-	migrateGlobalTwoFactor()
-	migrateInboundOwners()
-	migrateInboundAccess()
-	return runSeeders(isUsersEmpty)
+	migrateSuperAdmin(db)
+	migrateGlobalTwoFactor(db)
+	migrateInboundOwners(db)
+	migrateInboundAccess(db)
+	if err := runSeeders(db, isUsersEmpty); err != nil {
+		return err
+	}
+	if prepare != nil {
+		if err := prepare(db); err != nil {
+			return err
+		}
+	}
+	activeDB.Store(db)
+	return nil
 }
 
 // GetSettingValue opens the DB and returns a single `settings` value via a plain
@@ -449,6 +467,7 @@ func GetSettingValue(dbPath, key string) (string, error) {
 
 // CloseDB closes the database connection if it exists.
 func CloseDB() error {
+	db := GetDB()
 	if db != nil {
 		sqlDB, err := db.DB()
 		if err != nil {
@@ -461,7 +480,7 @@ func CloseDB() error {
 
 // GetDB returns the global GORM database instance.
 func GetDB() *gorm.DB {
-	return db
+	return activeDB.Load()
 }
 
 func IsNotFound(err error) bool {
@@ -481,13 +500,20 @@ func IsSQLiteDB(file io.ReaderAt) (bool, error) {
 
 // Checkpoint folds the WAL back into the main database file.
 //
-// TRUNCATE, not the default PASSIVE. Used by ExportSnapshot's fallback and by
-// callers that need the on-disk .db to be complete without a VACUUM copy.
+// TRUNCATE folds all frames into the main file before an import moves it aside.
 func Checkpoint() error {
+	db := GetDB()
 	if db == nil {
 		return errors.New("database not ready")
 	}
-	return db.Exec("PRAGMA wal_checkpoint(TRUNCATE);").Error
+	var busy, logFrames, checkpointedFrames int
+	if err := db.Raw("PRAGMA wal_checkpoint(TRUNCATE)").Row().Scan(&busy, &logFrames, &checkpointedFrames); err != nil {
+		return err
+	}
+	if busy != 0 {
+		return errors.New("SQLite WAL checkpoint is busy")
+	}
+	return nil
 }
 
 // ExportSnapshot returns a consistent copy of the live database as SQLite bytes.
@@ -495,6 +521,7 @@ func Checkpoint() error {
 // reading the live .db file after a checkpoint can. The destination must not
 // already exist (SQLite rule), so the temp file is removed before VACUUM.
 func ExportSnapshot() ([]byte, error) {
+	db := GetDB()
 	if db == nil {
 		return nil, errors.New("database not ready")
 	}
@@ -510,16 +537,11 @@ func ExportSnapshot() ([]byte, error) {
 	if err := os.Remove(path); err != nil {
 		return nil, err
 	}
+	defer os.Remove(path)
 	quoted := strings.ReplaceAll(path, "'", "''")
 	if err := db.Exec("VACUUM INTO '" + quoted + "'").Error; err != nil {
-		os.Remove(path)
-		// Older SQLite or a locked dest: fold WAL then copy the live file.
-		if err2 := Checkpoint(); err2 != nil {
-			return nil, err
-		}
-		return os.ReadFile(config.GetDBPath())
+		return nil, err
 	}
-	defer os.Remove(path)
 	return os.ReadFile(path)
 }
 
@@ -527,17 +549,16 @@ func ExportSnapshot() ([]byte, error) {
 //
 // Needed wherever a database file is swapped out: the sidecars are named after
 // the PATH, not the file, so leaving them next to a freshly imported database
-// pairs a foreign WAL with it, which is a documented corruption path. Closing the
-// DB normally removes them, but that close is best-effort in both import paths
-// (the error is logged, not fatal) and a crash mid-import leaves them behind.
-// Missing files are not an error.
-func RemoveSidecars(dbPath string) {
-	// log, not the project logger: `logger` in this file is gorm's.
+// pairs a foreign WAL with it. A caller must close the connection first. Missing
+// files are not an error.
+func RemoveSidecars(dbPath string) error {
+	var cleanupErr error
 	for _, suffix := range []string{"-wal", "-shm"} {
 		if err := os.Remove(dbPath + suffix); err != nil && !os.IsNotExist(err) {
-			log.Printf("database: could not remove %s%s: %v", dbPath, suffix, err)
+			cleanupErr = errors.Join(cleanupErr, err)
 		}
 	}
+	return cleanupErr
 }
 
 // ValidateSQLiteDB opens the provided sqlite DB path with a throw-away connection
@@ -568,8 +589,8 @@ func ValidateSQLiteDB(dbPath string) error {
 
 // MigrateSuperAdminForTest exposes the super-admin promotion so tests can drive
 // the upgrade path against an already-open DB.
-func MigrateSuperAdminForTest() { migrateSuperAdmin() }
+func MigrateSuperAdminForTest() { migrateSuperAdmin(GetDB()) }
 
 // MigrateGlobalTwoFactorForTest exposes the 2FA migration so tests can drive the
 // upgrade path against an already-open DB.
-func MigrateGlobalTwoFactorForTest() { migrateGlobalTwoFactor() }
+func MigrateGlobalTwoFactorForTest() { migrateGlobalTwoFactor(GetDB()) }

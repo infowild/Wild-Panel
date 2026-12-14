@@ -34,10 +34,10 @@
 ### Building & Running
 ```bash
 # Build (CGO required for sqlite)
-CGO_ENABLED=1 go build -o vpn-ui main.go
+CGO_ENABLED=1 go build -o vpn-ui .
 
 # Run with debug logging
-XUI_DEBUG=true go run ./main.go
+VPNUI_DEBUG=true go run . run
 # Or use task: "go: run"
 
 # Test

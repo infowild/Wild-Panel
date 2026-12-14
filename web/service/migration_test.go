@@ -1,8 +1,10 @@
 package service
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mhsanaei/3x-ui/v2/config"
@@ -12,6 +14,58 @@ import (
 
 	"gorm.io/gorm"
 )
+
+func TestReplaceDatabaseReopensOriginalOnFailure(t *testing.T) {
+	for _, name := range []string{"rename", "prepare"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("WILDPANEL_DB_FOLDER", dir)
+			dbPath := config.GetDBPath()
+			staged := filepath.Join(dir, "incoming.db")
+			if name == "prepare" {
+				if err := database.InitDB(staged); err != nil {
+					t.Fatal(err)
+				}
+				upsertSetting(t, database.GetDB(), "subTitle", "imported")
+				if err := database.CloseDB(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := database.InitDB(dbPath); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = database.CloseDB() })
+			upsertSetting(t, database.GetDB(), "subTitle", "original")
+
+			prepareErr := errors.New("could not preserve settings")
+			_, err := replaceDatabase(staged, dbPath, func(incoming *gorm.DB) error {
+				if got := getSetting(t, incoming, "subTitle"); got != "imported" {
+					t.Errorf("prepared the wrong database: %q", got)
+				}
+				return prepareErr
+			})
+			if name == "prepare" && !errors.Is(err, prepareErr) || name == "rename" && !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected import error: %v", err)
+			}
+			if got := getSetting(t, database.GetDB(), "subTitle"); got != "original" {
+				t.Fatalf("restored setting = %q, want original", got)
+			}
+			upsertSetting(t, database.GetDB(), "subTitle", "still writable")
+			if got := getSetting(t, database.GetDB(), "subTitle"); got != "still writable" {
+				t.Fatalf("reopened database failed to persist a write: %q", got)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range entries {
+				if strings.Contains(entry.Name(), ".backup-") {
+					t.Errorf("unexpected fallback after recovery: %s", entry.Name())
+				}
+			}
+		})
+	}
+}
 
 func upsertSetting(t *testing.T, db *gorm.DB, key, value string) {
 	t.Helper()

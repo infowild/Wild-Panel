@@ -3,17 +3,21 @@ package job
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mhsanaei/3x-ui/v2/database"
 	"github.com/mhsanaei/3x-ui/v2/database/model"
 	"github.com/mhsanaei/3x-ui/v2/logger"
 	"github.com/mhsanaei/3x-ui/v2/xray"
+	"gorm.io/gorm"
 )
 
 // IPWithTimestamp tracks an IP address with its last seen timestamp
@@ -39,6 +43,7 @@ type IPWithTimestamp struct {
 // So everything below is telemetry: it may be late, empty (the shipped access log default
 // is "none"), or plain absent without any effect on the limit that is actually applied.
 type CheckClientIpJob struct {
+	mu        sync.Mutex
 	lastClear int64
 
 	// logOffset is how far into the access log the last scrape got, so the next one
@@ -57,6 +62,7 @@ type CheckClientIpJob struct {
 	// so lines parsed on an earlier pass are still represented. Re-reading them
 	// produced the same merged result at 360x the cost.
 	logOffset int64
+	logFile   os.FileInfo
 
 	// limitIpCache / limitIpCachedAt memoize hasLimitIp, which otherwise JSON-decodes
 	// every client on every inbound on every tick just to answer one boolean.
@@ -77,8 +83,6 @@ var (
 // late costs nothing; re-deriving it every 10s cost a full scan of every client.
 const limitIpCacheTTL = int64(60)
 
-var job *CheckClientIpJob
-
 // ipStaleAfterSeconds is how long an address stays listed for a client after the access
 // log stops mentioning it.
 //
@@ -91,76 +95,112 @@ const ipStaleAfterSeconds = int64(30 * 60)
 
 // NewCheckClientIpJob creates a new client IP monitoring job instance.
 func NewCheckClientIpJob() *CheckClientIpJob {
-	job = new(CheckClientIpJob)
-	return job
+	return new(CheckClientIpJob)
 }
 
 func (j *CheckClientIpJob) Run() {
+	if !j.mu.TryLock() {
+		return
+	}
+	defer j.mu.Unlock()
+
 	if j.lastClear == 0 {
 		j.lastClear = time.Now().Unix()
 	}
 
-	if !j.accessLogAvailable() {
+	accessLogPath, err := xray.GetAccessLogPath()
+	if err != nil || accessLogPath == "" || accessLogPath == "none" {
 		return
 	}
 
 	// Gated on some client somewhere having a cap because that is exactly when the panel
 	// renders the IP log (the modal's row is gated on limitIp > 0). With no cap set
 	// anywhere, parsing the log every 10s would produce rows nothing displays.
-	if j.hasLimitIp() {
-		j.processLogFile()
+	hasLimit, err := j.hasLimitIp()
+	if err != nil {
+		logger.Warningf("checking client IP limits: %v", err)
+		return
+	}
+	if hasLimit {
+		if err := j.processLogFile(accessLogPath); err != nil {
+			logger.Warningf("client IP log: %v", err)
+			return // keep unread entries for the next scrape, including during rotation
+		}
 	}
 
 	// Hourly only. The scrape no longer truncates the log to force a re-read (there is no
 	// ban to re-trigger), so this is purely the access log's own rotation into the
 	// persistent copy, which is what it was for whenever nothing was over its limit.
 	if time.Now().Unix()-j.lastClear > 3600 {
-		j.clearAccessLog()
+		var consumed *int64
+		if hasLimit {
+			consumed = &j.logOffset
+		}
+		if err := j.clearAccessLog(accessLogPath, consumed); err != nil {
+			logger.Warningf("rotating client IP log: %v", err)
+		}
 	}
 }
 
-func (j *CheckClientIpJob) clearAccessLog() {
-	logAccessP, err := os.OpenFile(xray.GetAccessPersistentLogPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	j.checkError(err)
-	defer logAccessP.Close()
-
-	accessLogPath, err := xray.GetAccessLogPath()
-	j.checkError(err)
-
-	file, err := os.Open(accessLogPath)
-	j.checkError(err)
+func (j *CheckClientIpJob) clearAccessLog(accessLogPath string, consumed *int64) error {
+	file, err := os.OpenFile(accessLogPath, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
 	defer file.Close()
 
-	_, err = io.Copy(logAccessP, file)
-	j.checkError(err)
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if consumed != nil && (!os.SameFile(j.logFile, info) || info.Size() != *consumed) {
+		return nil // the next scrape must save the tail before it can be rotated
+	}
 
-	err = os.Truncate(accessLogPath, 0)
-	j.checkError(err)
+	logAccessP, err := os.OpenFile(xray.GetAccessPersistentLogPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(logAccessP, file)
+	if err := errors.Join(err, logAccessP.Close()); err != nil {
+		return err
+	}
+	if err := file.Truncate(0); err != nil {
+		return err
+	}
 
 	// The file we have been tracking an offset into is now empty; the next scrape
 	// must start from the top or it would skip everything Xray writes next.
 	j.logOffset = 0
+	j.logFile = nil
 	j.lastClear = time.Now().Unix()
+	return nil
 }
 
-func (j *CheckClientIpJob) hasLimitIp() bool {
+func (j *CheckClientIpJob) hasLimitIp() (bool, error) {
 	now := time.Now().Unix()
 	if j.limitIpCachedAt != 0 && now-j.limitIpCachedAt < limitIpCacheTTL {
-		return j.limitIpCache
+		return j.limitIpCache, nil
 	}
-	result := j.computeHasLimitIp()
+	result, err := j.computeHasLimitIp()
+	if err != nil {
+		return false, err
+	}
 	j.limitIpCache, j.limitIpCachedAt = result, now
-	return result
+	return result, nil
 }
 
-func (j *CheckClientIpJob) computeHasLimitIp() bool {
+func (j *CheckClientIpJob) computeHasLimitIp() (bool, error) {
 	db := database.GetDB()
 
 	// The inbound-level cap is a column, so ask the database instead of decoding
 	// JSON to find out. Most panels that use IP limits at all set this one.
 	var withColumnCap int64
-	if err := db.Model(model.Inbound{}).Where("ip_limit > 0").Count(&withColumnCap).Error; err == nil && withColumnCap > 0 {
-		return true
+	if err := db.Model(model.Inbound{}).Where("ip_limit > 0").Count(&withColumnCap).Error; err != nil {
+		return false, err
+	}
+	if withColumnCap > 0 {
+		return true, nil
 	}
 
 	var inbounds []*model.Inbound
@@ -169,7 +209,7 @@ func (j *CheckClientIpJob) computeHasLimitIp() bool {
 	// override, so the JSON decode below runs on a fraction of the table.
 	err := db.Model(model.Inbound{}).Where("settings LIKE ?", "%limitIp%").Find(&inbounds).Error
 	if err != nil {
-		return false
+		return false, err
 	}
 
 	for _, inbound := range inbounds {
@@ -184,12 +224,12 @@ func (j *CheckClientIpJob) computeHasLimitIp() bool {
 		for _, client := range clients {
 			limitIp := client.LimitIP
 			if limitIp > 0 {
-				return true
+				return true, nil
 			}
 		}
 	}
 
-	return false
+	return false, nil
 }
 
 // scanAccessLog reads the access log from `offset` and returns every (email -> ip ->
@@ -198,26 +238,23 @@ func (j *CheckClientIpJob) computeHasLimitIp() bool {
 // Split out of processLogFile so the offset arithmetic — the part that decides whether
 // this job costs one line of work or the whole file — is exercised directly by tests
 // rather than by a copy of it.
-func scanAccessLog(f *os.File, offset int64) (map[string]map[string]int64, int64) {
+func scanAccessLog(f *os.File, offset int64) (map[string]map[string]int64, int64, error) {
 	observed := make(map[string]map[string]int64, 100)
 
 	// Resume where the last scrape stopped, and start over if the file shrank —
 	// clearAccessLog truncates hourly, and an external rotation would do the same.
 	// A file that shrank is a NEW file as far as our offset is concerned, so holding
 	// the old offset would skip everything written after it.
-	size := int64(0)
-	if fi, err := f.Stat(); err == nil {
-		size = fi.Size()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, offset, err
 	}
-	if offset > size {
+	if offset > fi.Size() {
 		offset = 0
 	}
 	if offset > 0 {
 		if _, err := f.Seek(offset, io.SeekStart); err != nil {
-			offset = 0
-			if _, err := f.Seek(0, io.SeekStart); err != nil {
-				return observed, 0
-			}
+			return nil, offset, err
 		}
 	}
 
@@ -235,6 +272,9 @@ func scanAccessLog(f *os.File, offset int64) (map[string]map[string]int64, int64
 	for {
 		line, rerr := reader.ReadString('\n')
 		if rerr != nil {
+			if !errors.Is(rerr, io.EOF) {
+				return nil, offset, rerr
+			}
 			break // EOF (possibly with a partial line, deliberately left unconsumed)
 		}
 		consumed += int64(len(line))
@@ -275,36 +315,50 @@ func scanAccessLog(f *os.File, offset int64) (map[string]map[string]int64, int64
 			observed[email][ip] = timestamp
 		}
 	}
-	return observed, consumed
+	return observed, consumed, nil
 }
 
-func (j *CheckClientIpJob) processLogFile() {
-	accessLogPath, _ := xray.GetAccessLogPath()
+func (j *CheckClientIpJob) processLogFile(accessLogPath string) error {
 	file, err := os.Open(accessLogPath)
 	if err != nil {
-		return
+		return err
 	}
 	defer file.Close()
 
-	inboundClientIps, newOffset := scanAccessLog(file, j.logOffset)
-	j.logOffset = newOffset
-
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	offset := j.logOffset
+	if j.logFile != nil && !os.SameFile(j.logFile, info) {
+		offset = 0
+	}
+	inboundClientIps, newOffset, err := scanAccessLog(file, offset)
+	if err != nil {
+		return err
+	}
+	db := database.GetDB()
 	for email, ipTimestamps := range inboundClientIps {
-
 		// Convert to IPWithTimestamp slice
 		ipsWithTime := make([]IPWithTimestamp, 0, len(ipTimestamps))
 		for ip, timestamp := range ipTimestamps {
 			ipsWithTime = append(ipsWithTime, IPWithTimestamp{IP: ip, Timestamp: timestamp})
 		}
 
-		clientIpsRecord, err := j.getInboundClientIps(email)
-		if err != nil {
-			j.addInboundClientIps(email, ipsWithTime)
-			continue
+		record := &model.InboundClientIps{ClientEmail: email}
+		err := db.Where("client_email = ?", email).First(record).Error
+		if err != nil && !database.IsNotFound(err) {
+			return fmt.Errorf("reading client IPs: %w", err)
 		}
-
-		j.updateInboundClientIps(clientIpsRecord, email, ipsWithTime)
+		if err := j.updateInboundClientIps(db, record, ipsWithTime); err != nil {
+			return fmt.Errorf("saving client IPs: %w", err)
+		}
 	}
+	// Retrying the same range is safe because the merge preserves the most
+	// recent timestamp for each address, including any rows already saved.
+	j.logOffset = newOffset
+	j.logFile = info
+	return nil
 }
 
 // mergeClientIps combines the persisted (old) and freshly observed (new)
@@ -332,62 +386,6 @@ func mergeClientIps(old, new []IPWithTimestamp, staleCutoff int64) map[string]in
 	return ipMap
 }
 
-// accessLogAvailable reports whether Xray is writing an access log to read.
-//
-// Silent when it is not. The shipped template disables the access log ("access": "none"),
-// and now that a cap is enforced without it, a client with a cap and no access log is a
-// perfectly working limit with no IP list to show, not a misconfiguration: warning on
-// every 10s tick would be pure noise about a feature that is doing its job.
-func (j *CheckClientIpJob) accessLogAvailable() bool {
-	accessLogPath, err := xray.GetAccessLogPath()
-	if err != nil {
-		return false
-	}
-	return accessLogPath != "none" && accessLogPath != ""
-}
-
-func (j *CheckClientIpJob) checkError(e error) {
-	if e != nil {
-		logger.Warning("client ip job err:", e)
-	}
-}
-
-func (j *CheckClientIpJob) getInboundClientIps(clientEmail string) (*model.InboundClientIps, error) {
-	db := database.GetDB()
-	InboundClientIps := &model.InboundClientIps{}
-	err := db.Model(model.InboundClientIps{}).Where("client_email = ?", clientEmail).First(InboundClientIps).Error
-	if err != nil {
-		return nil, err
-	}
-	return InboundClientIps, nil
-}
-
-func (j *CheckClientIpJob) addInboundClientIps(clientEmail string, ipsWithTime []IPWithTimestamp) error {
-	inboundClientIps := &model.InboundClientIps{}
-	jsonIps, err := json.Marshal(ipsWithTime)
-	j.checkError(err)
-
-	inboundClientIps.ClientEmail = clientEmail
-	inboundClientIps.Ips = string(jsonIps)
-
-	db := database.GetDB()
-	tx := db.Begin()
-
-	defer func() {
-		if err == nil {
-			tx.Commit()
-		} else {
-			tx.Rollback()
-		}
-	}()
-
-	err = tx.Save(inboundClientIps).Error
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
 // updateInboundClientIps folds this scan's addresses into the client's stored list.
 //
 // The client's own cap is deliberately not read here, and neither is its inbound: this
@@ -395,7 +393,7 @@ func (j *CheckClientIpJob) addInboundClientIps(clientEmail string, ipsWithTime [
 // recorded, including one the core is refusing, because a view that hid it would answer
 // "which addresses is this account being used from" with a lie, and that is the only
 // question the list is asked.
-func (j *CheckClientIpJob) updateInboundClientIps(inboundClientIps *model.InboundClientIps, clientEmail string, newIpsWithTime []IPWithTimestamp) {
+func (j *CheckClientIpJob) updateInboundClientIps(db *gorm.DB, inboundClientIps *model.InboundClientIps, newIpsWithTime []IPWithTimestamp) error {
 	var oldIpsWithTime []IPWithTimestamp
 	if inboundClientIps.Ips != "" {
 		json.Unmarshal([]byte(inboundClientIps.Ips), &oldIpsWithTime)
@@ -423,7 +421,5 @@ func (j *CheckClientIpJob) updateInboundClientIps(inboundClientIps *model.Inboun
 	jsonIps, _ := json.Marshal(dbIps)
 	inboundClientIps.Ips = string(jsonIps)
 
-	if err := database.GetDB().Save(inboundClientIps).Error; err != nil {
-		logger.Error("failed to save inboundClientIps:", err)
-	}
+	return db.Save(inboundClientIps).Error
 }

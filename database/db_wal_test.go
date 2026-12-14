@@ -14,14 +14,14 @@ func TestInitDBEnablesWAL(t *testing.T) {
 		t.Fatal(err)
 	}
 	var mode string
-	if err := db.Raw("PRAGMA journal_mode;").Scan(&mode).Error; err != nil {
+	if err := GetDB().Raw("PRAGMA journal_mode;").Scan(&mode).Error; err != nil {
 		t.Fatal(err)
 	}
 	if mode != "wal" {
 		t.Fatalf("journal_mode = %q, want wal (readers stall behind every writer without it)", mode)
 	}
 	var busy int
-	if err := db.Raw("PRAGMA busy_timeout;").Scan(&busy).Error; err != nil {
+	if err := GetDB().Raw("PRAGMA busy_timeout;").Scan(&busy).Error; err != nil {
 		t.Fatal(err)
 	}
 	if busy != 10000 {
@@ -29,7 +29,7 @@ func TestInitDBEnablesWAL(t *testing.T) {
 	}
 	// TRUNCATE checkpoint must leave a zero-length WAL, which is what makes the
 	// panel's DB-download a complete snapshot of the .db file alone.
-	if err := db.Exec("CREATE TABLE t(x); INSERT INTO t VALUES (1);").Error; err != nil {
+	if err := GetDB().Exec("CREATE TABLE t(x); INSERT INTO t VALUES (1);").Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := Checkpoint(); err != nil {
@@ -66,7 +66,7 @@ func TestExportSnapshot(t *testing.T) {
 	if err := InitDB(p); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec("CREATE TABLE snap(x INTEGER); INSERT INTO snap VALUES (42);").Error; err != nil {
+	if err := GetDB().Exec("CREATE TABLE snap(x INTEGER); INSERT INTO snap VALUES (42);").Error; err != nil {
 		t.Fatal(err)
 	}
 	raw, err := ExportSnapshot()

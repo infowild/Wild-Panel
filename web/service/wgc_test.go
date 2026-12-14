@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -120,22 +121,27 @@ func TestWgcXrayConfig(t *testing.T) {
 	t.Logf("generated config (%d bytes)", len(blob))
 
 	// This is an integration check against the real core bundle, which is built
-	// (and CI-cached) rather than committed. Skip unless the bundle is COMPLETE:
-	// the generated routing carries a `geoip:private` rule, so xray -test loads
-	// geoip.dat from its own directory and exits non-zero when only the binary
-	// was restored. Guarding on the binary alone turned a partial cache restore
-	// into a release failure that had nothing to do with the code under test.
-	coreDir := "../../corebundle/core/amd64"
-	xrayBin := filepath.Join(coreDir, "xray")
+	// (and CI-cached) rather than committed. The core is architecture-specific,
+	// while the Geo files are shared across architectures.
+	coreDir, err := filepath.Abs("../../corebundle/core")
+	if err != nil {
+		t.Fatal(err)
+	}
+	xrayBin := filepath.Join(coreDir, runtime.GOARCH, "xray")
 	for _, required := range []string{xrayBin,
 		filepath.Join(coreDir, "geoip.dat"),
 		filepath.Join(coreDir, "geosite.dat"),
 	} {
 		if _, err := os.Stat(required); err != nil {
+			if os.Getenv("WILDPANEL_REQUIRE_CORE_BUNDLE") == "1" {
+				t.Fatalf("core bundle incomplete, %s missing: %v", required, err)
+			}
 			t.Skipf("core bundle incomplete, %s missing: %v", required, err)
 		}
 	}
-	out, err := exec.Command(xrayBin, "-test", "-c", cfgPath).CombinedOutput()
+	cmd := exec.Command(xrayBin, "-test", "-c", cfgPath)
+	cmd.Env = append(os.Environ(), "xray.location.asset="+coreDir)
+	out, err := cmd.CombinedOutput()
 	t.Logf("xray -test output:\n%s", string(out))
 	if err != nil {
 		// dump the routing + dokodemo portion of the config for diagnosis

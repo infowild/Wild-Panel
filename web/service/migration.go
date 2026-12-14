@@ -1,15 +1,17 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"sync"
 
 	"github.com/mhsanaei/3x-ui/v2/config"
 	"github.com/mhsanaei/3x-ui/v2/database"
 	"github.com/mhsanaei/3x-ui/v2/database/model"
 	"github.com/mhsanaei/3x-ui/v2/logger"
-	"github.com/mhsanaei/3x-ui/v2/util/common"
 	"github.com/mhsanaei/3x-ui/v2/xray"
 
 	"gorm.io/gorm"
@@ -71,126 +73,26 @@ type ImportReport struct {
 // preservedSettingKeys). activate regenerates daemon configs and restarts Xray; a
 // fresh CLI install passes false because the panel is not running yet and its own
 // startup will bring services up against the imported data.
-//
-// The swap is crash-safe: the current DB is moved aside to a .backup and restored
-// if any step through InitDB fails, so a failed import never leaves the panel with
-// no database. Mirrors ImportDB, which this shares its swap shape with.
 func (s *ServerService) ImportForeignDB(src dbFile, activate bool) (*ImportReport, error) {
-	// Validate the upload is actually a SQLite file before touching anything.
-	isValidDb, err := database.IsSQLiteDB(src)
-	if err != nil {
-		return nil, common.NewErrorf("Error checking db file format: %v", err)
-	}
-	if !isValidDb {
-		return nil, common.NewError("Invalid db file format")
-	}
-	if _, err = src.Seek(0, io.SeekStart); err != nil {
-		return nil, common.NewErrorf("Error resetting file reader: %v", err)
-	}
-
-	// Snapshot the settings that must survive the swap, from the live DB, while it
-	// is still the current one. Effective values (a DB row, else the built-in
-	// default) so a key that was never written still overwrites the backup's copy.
-	preserved := s.snapshotPreservedSettings()
+	databaseImportMu.Lock()
+	defer databaseImportMu.Unlock()
 
 	dbPath := config.GetDBPath()
-	tempPath := fmt.Sprintf("%s.temp", dbPath)
-
-	if _, err := os.Stat(tempPath); err == nil {
-		if errRemove := os.Remove(tempPath); errRemove != nil {
-			return nil, common.NewErrorf("Error removing existing temporary db file: %v", errRemove)
-		}
-	}
-	tempFile, err := os.Create(tempPath)
+	tempPath, err := stageDatabaseImport(src, dbPath)
 	if err != nil {
-		return nil, common.NewErrorf("Error creating temporary db file: %v", err)
+		return nil, err
 	}
-	defer func() {
-		if tempFile != nil {
-			if cerr := tempFile.Close(); cerr != nil {
-				logger.Warningf("import: failed to close temp file: %v", cerr)
-			}
-		}
-		if _, err := os.Stat(tempPath); err == nil {
-			if rerr := os.Remove(tempPath); rerr != nil {
-				logger.Warningf("import: failed to remove temp file: %v", rerr)
-			}
-		}
-	}()
+	defer os.Remove(tempPath)
 
-	if _, err = io.Copy(tempFile, src); err != nil {
-		return nil, common.NewErrorf("Error saving db: %v", err)
+	preserved, err := s.snapshotPreservedSettings()
+	if err != nil {
+		return nil, err
 	}
-	if err = tempFile.Close(); err != nil {
-		return nil, common.NewErrorf("Error closing temporary db file: %v", err)
-	}
-	tempFile = nil
-
-	// Structural integrity of the upload, before it can replace a working DB.
-	if err = database.ValidateSQLiteDB(tempPath); err != nil {
-		return nil, common.NewErrorf("Invalid or corrupt db file: %v", err)
-	}
-
-	if errStop := s.StopXrayService(); errStop != nil {
-		logger.Warningf("import: failed to stop Xray before DB import: %v", errStop)
-	}
-	if errClose := database.CloseDB(); errClose != nil {
-		logger.Warningf("import: failed to close existing DB before replacement: %v", errClose)
-	}
-
-	fallbackPath := fmt.Sprintf("%s.backup", dbPath)
-	if _, err := os.Stat(fallbackPath); err == nil {
-		if errRemove := os.Remove(fallbackPath); errRemove != nil {
-			return nil, common.NewErrorf("Error removing existing fallback db file: %v", errRemove)
-		}
-	}
-	if err = os.Rename(dbPath, fallbackPath); err != nil {
-		return nil, common.NewErrorf("Error backing up current db file: %v", err)
-	}
-	// See the identical call in ServerService.ImportDB: the sidecars stay at the
-	// old path and must not be inherited by the imported database.
-	database.RemoveSidecars(dbPath)
-	dropFallback := false
-	defer func() {
-		if !dropFallback {
-			return
-		}
-		if _, err := os.Stat(fallbackPath); err == nil {
-			if rerr := os.Remove(fallbackPath); rerr != nil {
-				logger.Warningf("import: failed to remove fallback file: %v", rerr)
-			}
-		}
-	}()
-
-	if err = os.Rename(tempPath, dbPath); err != nil {
-		if errRename := restoreDBFallback(fallbackPath, dbPath); errRename != nil {
-			return nil, common.NewErrorf("Error moving db file and restoring fallback: %v", errRename)
-		}
-		return nil, common.NewErrorf("Error moving db file: %v", err)
-	}
-
-	// AutoMigrate the superset schema onto the backup and run the adopt migrations.
-	if err = database.InitDB(dbPath); err != nil {
-		_ = database.CloseDB()
-		if errRename := restoreDBFallback(fallbackPath, dbPath); errRename != nil {
-			return nil, common.NewErrorf("Error migrating db and restoring fallback: %v", errRename)
-		}
-		if errReinit := database.InitDB(dbPath); errReinit != nil {
-			logger.Errorf("import: restored fallback but re-init failed: %v", errReinit)
-		}
-		return nil, common.NewErrorf("Error migrating db: %v", err)
-	}
-
-	// Put this panel's reachability/identity settings back over the backup's.
-	if err = s.restorePreservedSettings(preserved); err != nil {
-		_ = database.CloseDB()
-		if errRename := restoreDBFallback(fallbackPath, dbPath); errRename != nil {
-			return nil, common.NewErrorf("Imported DB but failed to preserve panel settings: %v (restore failed: %v)", err, errRename)
-		}
-		if errReinit := database.InitDB(dbPath); errReinit != nil {
-			logger.Errorf("import: restored fallback but re-init failed: %v", errReinit)
-		}
-		return nil, common.NewErrorf("Imported DB but failed to preserve panel settings: %v", err)
+	fallbackPath, err := replaceDatabase(tempPath, dbPath, func(db *gorm.DB) error {
+		return s.restorePreservedSettings(db, preserved)
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	s.inboundService.MigrateDB()
@@ -206,24 +108,119 @@ func (s *ServerService) ImportForeignDB(src dbFile, activate bool) (*ImportRepor
 		s.l2tpService.InitL2tp()
 		s.pptpService.InitPptp()
 		if err = s.RestartXrayService(); err != nil {
-			dropFallback = true
-			return report, common.NewErrorf("Imported DB but failed to start Xray: %v", err)
+			return report, fmt.Errorf("imported database but failed to start Xray (previous database kept at %s): %w", fallbackPath, err)
 		}
 	}
 
-	dropFallback = true
+	removeImportBackup(fallbackPath)
 	return report, nil
+}
+
+var databaseImportMu sync.Mutex
+
+func stageDatabaseImport(src dbFile, dbPath string) (string, error) {
+	valid, err := database.IsSQLiteDB(src)
+	if err != nil {
+		return "", fmt.Errorf("checking database format: %w", err)
+	}
+	if !valid {
+		return "", errors.New("invalid database file format")
+	}
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		return "", fmt.Errorf("resetting database reader: %w", err)
+	}
+
+	file, err := os.CreateTemp(filepath.Dir(dbPath), ".db-import-*")
+	if err != nil {
+		return "", fmt.Errorf("staging database: %w", err)
+	}
+	path := file.Name()
+	_, copyErr := io.Copy(file, src)
+	if err := errors.Join(copyErr, file.Close()); err != nil {
+		_ = os.Remove(path)
+		return "", fmt.Errorf("staging database: %w", err)
+	}
+	if err := database.ValidateSQLiteDB(path); err != nil {
+		_ = os.Remove(path)
+		return "", fmt.Errorf("invalid or corrupt database: %w", err)
+	}
+	return path, nil
+}
+
+// Keep Xray running on its current config until the new DB has been opened and
+// prepared. A failed swap reopens the original connection before returning.
+func replaceDatabase(staged, dbPath string, prepare func(*gorm.DB) error) (string, error) {
+	if err := database.Checkpoint(); err != nil {
+		return "", fmt.Errorf("checkpointing current database: %w", err)
+	}
+	if err := database.CloseDB(); err != nil {
+		return "", reopenDatabase(dbPath, fmt.Errorf("closing current database: %w", err))
+	}
+
+	// SQLite normally removes the WAL on final close. Preserve it and reopen
+	// the original DB if another connection left frames behind.
+	if wal, err := os.Stat(dbPath + "-wal"); err == nil && wal.Size() > 0 {
+		return "", reopenDatabase(dbPath, errors.New("current database still has an active WAL"))
+	} else if err != nil && !os.IsNotExist(err) {
+		return "", reopenDatabase(dbPath, fmt.Errorf("checking current database WAL: %w", err))
+	}
+	if err := database.RemoveSidecars(dbPath); err != nil {
+		return "", reopenDatabase(dbPath, fmt.Errorf("clearing current database sidecars: %w", err))
+	}
+
+	backup, err := os.CreateTemp(filepath.Dir(dbPath), filepath.Base(dbPath)+".backup-*")
+	if err != nil {
+		return "", reopenDatabase(dbPath, fmt.Errorf("creating database fallback: %w", err))
+	}
+	fallback := backup.Name()
+	if err := backup.Close(); err != nil {
+		removeImportBackup(fallback)
+		return "", reopenDatabase(dbPath, fmt.Errorf("closing database fallback: %w", err))
+	}
+	if err := CopyFile(dbPath, fallback); err != nil {
+		removeImportBackup(fallback)
+		return "", reopenDatabase(dbPath, fmt.Errorf("saving database fallback: %w", err))
+	}
+
+	if err := os.Rename(staged, dbPath); err != nil {
+		removeImportBackup(fallback)
+		return "", reopenDatabase(dbPath, fmt.Errorf("replacing database: %w", err))
+	}
+	if err := database.InitDBWith(dbPath, prepare); err != nil {
+		importErr := fmt.Errorf("opening imported database: %w", err)
+		if err := database.RemoveSidecars(dbPath); err != nil {
+			return "", errors.Join(importErr, fmt.Errorf("clearing imported database sidecars (previous database at %s): %w", fallback, err))
+		}
+		if err := os.Rename(fallback, dbPath); err != nil {
+			return "", errors.Join(importErr, fmt.Errorf("restoring previous database from %s: %w", fallback, err))
+		}
+		return "", reopenDatabase(dbPath, importErr)
+	}
+	return fallback, nil
+}
+
+func reopenDatabase(dbPath string, cause error) error {
+	if err := database.InitDB(dbPath); err != nil {
+		return errors.Join(cause, fmt.Errorf("reopening previous database: %w", err))
+	}
+	return cause
+}
+
+func removeImportBackup(path string) {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		logger.Warningf("import: could not remove database fallback %s: %v", path, err)
+	}
 }
 
 // snapshotPreservedSettings reads the effective value of each preserved key: the
 // stored row if present, else the built-in default. A key with neither (e.g.
 // radiusSecret on a never-provisioned box) is simply absent from the snapshot and
 // is left as the backup has it.
-func (s *ServerService) snapshotPreservedSettings() map[string]string {
+func (s *ServerService) snapshotPreservedSettings() (map[string]string, error) {
 	db := database.GetDB()
 	var rows []model.Setting
 	if err := db.Where("key IN ?", preservedSettingKeys).Find(&rows).Error; err != nil {
-		logger.Warningf("import: could not read current settings to preserve: %v", err)
+		return nil, fmt.Errorf("reading current settings to preserve: %w", err)
 	}
 	stored := make(map[string]string, len(rows))
 	for _, r := range rows {
@@ -237,12 +234,11 @@ func (s *ServerService) snapshotPreservedSettings() map[string]string {
 			out[key] = v
 		}
 	}
-	return out
+	return out, nil
 }
 
 // restorePreservedSettings upserts the snapshot into the freshly imported DB.
-func (s *ServerService) restorePreservedSettings(preserved map[string]string) error {
-	db := database.GetDB()
+func (s *ServerService) restorePreservedSettings(db *gorm.DB, preserved map[string]string) error {
 	return db.Transaction(func(tx *gorm.DB) error {
 		for key, value := range preserved {
 			setting := &model.Setting{}

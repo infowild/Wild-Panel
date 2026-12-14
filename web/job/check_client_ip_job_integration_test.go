@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +15,51 @@ import (
 	xuilogger "github.com/mhsanaei/3x-ui/v2/logger"
 	"github.com/op/go-logging"
 )
+
+func TestAccessLogRetriesFailedDatabaseWriteBeforeRotation(t *testing.T) {
+	setupIntegrationDB(t)
+	binDir := t.TempDir()
+	t.Setenv("WILDPANEL_BIN_FOLDER", binDir)
+	accessPath := filepath.Join(binDir, "access.log")
+	config, err := json.Marshal(map[string]any{"log": map[string]string{"access": accessPath}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "config.json"), config, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const email = "retry@x"
+	seedInboundWithClient(t, "inbound-retry", email, 1)
+	now := time.Now().UTC()
+	appendLines(t, accessPath, true, now.Format("2006/01/02 15:04:05")+" from tcp:192.0.2.7:12345 accepted tcp:example.com:443 email: "+email)
+	db := database.GetDB()
+	if err := db.Exec(`CREATE TRIGGER reject_ip_log BEFORE INSERT ON inbound_client_ips
+		BEGIN SELECT RAISE(ABORT, 'test write failure'); END`).Error; err != nil {
+		t.Fatal(err)
+	}
+	job := NewCheckClientIpJob()
+	if err := job.processLogFile(accessPath); err == nil || !strings.Contains(err.Error(), "test write failure") {
+		t.Fatalf("expected the SQLite write error, got %v", err)
+	}
+	job.lastClear = now.Add(-2 * time.Hour).Unix()
+	job.Run()
+	if job.logOffset != 0 {
+		t.Fatalf("offset moved after failed write: %d", job.logOffset)
+	}
+	if data, err := os.ReadFile(accessPath); err != nil || len(data) == 0 {
+		t.Fatalf("unpersisted log was lost during rotation: %q, %v", data, err)
+	}
+	if err := db.Exec("DROP TRIGGER reject_ip_log").Error; err != nil {
+		t.Fatal(err)
+	}
+	job.Run()
+	if got := ipSet(readClientIps(t, email))["192.0.2.7"]; got != now.Unix() {
+		t.Fatalf("retry did not persist the original IP observation: %d", got)
+	}
+	if data, err := os.ReadFile(accessPath); err != nil || len(data) != 0 {
+		t.Fatalf("log was not rotated after saving: %q, %v", data, err)
+	}
+}
 
 // vpn-ui logger must be initialised once before any code path that can
 // log a warning. otherwise log.Warningf panics on a nil logger.
@@ -141,7 +187,9 @@ func TestUpdateInboundClientIps_RecordsLiveAndRecentIps(t *testing.T) {
 		{IP: "128.71.1.1", Timestamp: now},
 	}
 
-	j.updateInboundClientIps(row, email, live)
+	if err := j.updateInboundClientIps(database.GetDB(), row, live); err != nil {
+		t.Fatal(err)
+	}
 
 	persisted := ipSet(readClientIps(t, email))
 	for _, want := range []string{"128.71.1.1", "10.0.0.1", "10.0.0.2", "10.0.0.3"} {
@@ -178,7 +226,9 @@ func TestUpdateInboundClientIps_OverLimitIpIsRecordedNotBanned(t *testing.T) {
 		{IP: "192.0.2.9", Timestamp: now},
 	}
 
-	j.updateInboundClientIps(row, email, live)
+	if err := j.updateInboundClientIps(database.GetDB(), row, live); err != nil {
+		t.Fatal(err)
+	}
 
 	persisted := ipSet(readClientIps(t, email))
 	for _, want := range []string{"10.1.0.1", "192.0.2.9"} {
@@ -208,11 +258,15 @@ func TestUpdateInboundClientIps_PersistsInStableOrder(t *testing.T) {
 	}
 
 	j := NewCheckClientIpJob()
-	j.updateInboundClientIps(row, email, scan)
+	if err := j.updateInboundClientIps(database.GetDB(), row, scan); err != nil {
+		t.Fatal(err)
+	}
 	want := readClientIps(t, email)
 
 	for i := 0; i < 10; i++ {
-		j.updateInboundClientIps(row, email, scan)
+		if err := j.updateInboundClientIps(database.GetDB(), row, scan); err != nil {
+			t.Fatal(err)
+		}
 		got := readClientIps(t, email)
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("run %d reordered the list\ngot:  %v\nwant: %v", i+2, got, want)
