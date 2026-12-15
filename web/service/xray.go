@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	stdatomic "sync/atomic"
 	"time"
 
 	"github.com/mhsanaei/3x-ui/v2/logger"
@@ -17,7 +18,7 @@ import (
 )
 
 var (
-	p                 *xray.Process
+	xrayProcess       stdatomic.Pointer[xray.Process]
 	lock              sync.Mutex
 	isNeedXrayRestart atomic.Bool // Indicates that restart was requested for Xray
 	// UnixNano of the most recent restart request, and of the one that opened the
@@ -25,7 +26,6 @@ var (
 	xrayRestartReqAt   atomic.Int64
 	xrayRestartFirstAt atomic.Int64
 	isManuallyStopped  atomic.Bool // Indicates that Xray was stopped manually from the panel
-	result             string
 )
 
 const (
@@ -58,46 +58,42 @@ type XrayService struct {
 
 // IsXrayRunning checks if the Xray process is currently running.
 func (s *XrayService) IsXrayRunning() bool {
+	p := xrayProcess.Load()
 	return p != nil && p.IsRunning()
 }
 
 // GetXrayErr returns the error from the Xray process, if any.
 func (s *XrayService) GetXrayErr() error {
+	p := xrayProcess.Load()
 	if p == nil {
 		return nil
 	}
-
-	err := p.GetErr()
-	if err == nil {
-		return nil
-	}
-
-	return err
+	return p.GetErr()
 }
 
 // GetXrayResult returns the result string from the Xray process.
 func (s *XrayService) GetXrayResult() string {
-	if result != "" {
-		return result
-	}
-	if s.IsXrayRunning() {
+	p := xrayProcess.Load()
+	if p == nil || p.IsRunning() {
 		return ""
 	}
-	if p == nil {
-		return ""
-	}
-
-	result = p.GetResult()
-
-	return result
+	return p.GetResult()
 }
 
 // GetXrayVersion returns the version of the running Xray process.
 func (s *XrayService) GetXrayVersion() string {
+	p := xrayProcess.Load()
 	if p == nil {
 		return "Unknown"
 	}
 	return p.GetVersion()
+}
+
+func xrayAPIPort() int {
+	if p := xrayProcess.Load(); p != nil {
+		return p.GetAPIPort()
+	}
+	return 0
 }
 
 // RemoveIndex removes an element at the specified index from a slice.
@@ -681,7 +677,8 @@ func vpnBackstopTags(outboundConfigs []byte, egressDefaultTag string) (defaultTa
 
 // GetXrayTraffic fetches the current traffic statistics from the running Xray process.
 func (s *XrayService) GetXrayTraffic() ([]*xray.Traffic, []*xray.ClientTraffic, error) {
-	if !s.IsXrayRunning() {
+	p := xrayProcess.Load()
+	if p == nil || !p.IsRunning() {
 		err := errors.New("xray is not running")
 		logger.Debug("Attempted to fetch Xray traffic, but Xray is not running:", err)
 		return nil, nil, err
@@ -745,17 +742,20 @@ func (s *XrayService) RestartXray(isForce bool) error {
 		}
 	}
 
-	if s.IsXrayRunning() {
+	p := xrayProcess.Load()
+	if p != nil && p.IsRunning() {
 		if !isForce && p.GetConfig().Equals(xrayConfig) && !isNeedXrayRestart.Load() {
 			logger.Debug("It does not need to restart Xray")
 			return nil
 		}
-		p.Stop()
+		if err := p.Stop(); err != nil && p.IsRunning() {
+			return err
+		}
 	}
 
 	p = xray.NewProcess(xrayConfig)
-	result = ""
 	err = p.Start()
+	xrayProcess.Store(p)
 	if err != nil {
 		return err
 	}
@@ -769,7 +769,7 @@ func (s *XrayService) StopXray() error {
 	defer lock.Unlock()
 	isManuallyStopped.Store(true)
 	logger.Debug("Attempting to stop Xray...")
-	if s.IsXrayRunning() {
+	if p := xrayProcess.Load(); p != nil && p.IsRunning() {
 		return p.Stop()
 	}
 	return errors.New("xray is not running")

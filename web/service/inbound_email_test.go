@@ -33,9 +33,8 @@ func newInboundDB(t *testing.T) *InboundService {
 	// port 0, which XrayAPI.Init refuses before it dials, so the paths below run their
 	// DB half and skip the gRPC half. Clients are seeded disabled for the same reason:
 	// the AddUser/RemoveUser calls are guarded by the client's own enable flag.
-	orig := p
-	p = xray.NewProcess(&xray.Config{})
-	t.Cleanup(func() { p = orig })
+	orig := xrayProcess.Swap(xray.NewProcess(&xray.Config{}))
+	t.Cleanup(func() { xrayProcess.Store(orig) })
 	return &InboundService{}
 }
 

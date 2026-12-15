@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/mhsanaei/3x-ui/v2/database"
 	"github.com/mhsanaei/3x-ui/v2/logger"
 	"github.com/mhsanaei/3x-ui/v2/xray"
 
@@ -491,13 +492,19 @@ func (s *VpnOutboundService) Status(tag string) (bool, string) {
 // StopAll tears every tunnel down, for panel shutdown.
 func (s *VpnOutboundService) StopAll() {
 	for _, c := range s.load() {
-		if drv, err := vpnOutDriverFor(c.Kind); err == nil {
-			vpnOutUnbindEgress(c.Iface)
-			if err := drv.Down(c); err != nil {
-				logger.Warning("vpn outbound: could not stop", c.Tag, "on shutdown:", err)
-			}
+		if err := stopVpnOutbound(c); err != nil {
+			logger.Warning("vpn outbound: could not stop", c.Tag, "on shutdown:", err)
 		}
 	}
+}
+
+func stopVpnOutbound(cfg VpnOutboundConfig) error {
+	drv, err := vpnOutDriverFor(cfg.Kind)
+	if err != nil {
+		return err
+	}
+	vpnOutUnbindEgress(cfg.Iface)
+	return drv.Down(cfg)
 }
 
 // bringUp runs the driver and insists it names an interface. A driver that reports
@@ -717,6 +724,9 @@ func vpnOutRelaxHostRPFilter() {
 }
 
 func (s *VpnOutboundService) load() []VpnOutboundConfig {
+	if database.GetDB() == nil {
+		return nil
+	}
 	var settingService SettingService
 	raw, err := settingService.getString(vpnOutboundsSettingKey)
 	if err != nil || strings.TrimSpace(raw) == "" {

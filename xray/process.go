@@ -10,6 +10,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"sync"
 	"syscall"
 	"time"
 
@@ -144,7 +146,9 @@ func NewTestProcess(xrayConfig *Config, configPath string) *Process {
 }
 
 type process struct {
-	cmd *exec.Cmd
+	mu    sync.Mutex
+	child *os.Process
+	done  chan struct{}
 
 	version string
 	apiPort int
@@ -177,35 +181,42 @@ func newTestProcess(config *Config, configPath string) *process {
 
 // IsRunning returns true if the Xray process is currently running.
 func (p *process) IsRunning() bool {
-	if p.cmd == nil || p.cmd.Process == nil {
-		return false
-	}
-	if p.cmd.ProcessState == nil {
-		return true
-	}
-	return false
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.child != nil
 }
 
 // GetErr returns the last error encountered by the Xray process.
 func (p *process) GetErr() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	return p.exitErr
 }
 
 // GetResult returns the last log line or error from the Xray process.
 func (p *process) GetResult() string {
-	if len(p.logWriter.lastLine) == 0 && p.exitErr != nil {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if line := p.logWriter.lastLogLine(); line != "" {
+		return line
+	}
+	if p.exitErr != nil {
 		return p.exitErr.Error()
 	}
-	return p.logWriter.lastLine
+	return ""
 }
 
 // GetVersion returns the version string of the Xray process.
 func (p *process) GetVersion() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	return p.version
 }
 
 // GetAPIPort returns the API port used by the Xray process.
 func (p *Process) GetAPIPort() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	return p.apiPort
 }
 
@@ -216,21 +227,28 @@ func (p *Process) GetConfig() *Config {
 
 // GetOnlineClients returns the list of online clients for the Xray process.
 func (p *Process) GetOnlineClients() []string {
-	return p.onlineClients
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.onlineClients)
 }
 
 // SetOnlineClients sets the list of online clients for the Xray process.
 func (p *Process) SetOnlineClients(users []string) {
-	p.onlineClients = users
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.onlineClients = slices.Clone(users)
 }
 
 // GetUptime returns the uptime of the Xray process in seconds.
 func (p *Process) GetUptime() uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	return uint64(time.Since(p.startTime).Seconds())
 }
 
 // refreshAPIPort updates the API port from the inbound configs.
 func (p *process) refreshAPIPort() {
+	p.apiPort = 0
 	for _, inbound := range p.config.InboundConfigs {
 		if inbound.Tag == "api" {
 			p.apiPort = inbound.Port
@@ -257,7 +275,9 @@ func (p *process) refreshVersion() {
 
 // Start launches the Xray process with the current configuration.
 func (p *process) Start() (err error) {
-	if p.IsRunning() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.child != nil {
 		return errors.New("xray is already running")
 	}
 
@@ -288,7 +308,6 @@ func (p *process) Start() (err error) {
 	}
 
 	cmd := exec.Command(GetBinaryPath(), "-c", configPath)
-	p.cmd = cmd
 
 	// Hand the speed limit sidecar to the patched core out of band. An env var is used
 	// rather than a config section because Xray's app configs are protobuf Any values,
@@ -305,15 +324,27 @@ func (p *process) Start() (err error) {
 	}
 	cmd.Env = append(os.Environ(), "XRAY_SPEEDLIMIT_FILE="+speedLimitPath)
 
+	p.logWriter = NewLogWriter()
 	cmd.Stdout = p.logWriter
 	cmd.Stderr = p.logWriter
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start xray: %w", err)
+	}
 
+	p.child = cmd.Process
+	p.done = make(chan struct{})
+	p.exitErr = nil
+	p.startTime = time.Now()
 	go func() {
-		err := cmd.Run()
+		err := cmd.Wait()
 		if err != nil {
 			logger.Error("Failure in running xray-core:", err)
-			p.exitErr = err
 		}
+		p.mu.Lock()
+		p.exitErr = err
+		p.child = nil
+		close(p.done)
+		p.mu.Unlock()
 	}()
 
 	p.refreshVersion()
@@ -324,21 +355,40 @@ func (p *process) Start() (err error) {
 
 // Stop terminates the running Xray process.
 func (p *process) Stop() error {
-	if !p.IsRunning() {
+	p.mu.Lock()
+	child, done := p.child, p.done
+	if child == nil {
+		p.mu.Unlock()
 		return errors.New("xray is not running")
 	}
 
 	// Remove temporary config file used for test runs so main config is never touched
-	if p.configPath != "" {
-		if p.configPath != GetConfigPath() {
-			// Check if file exists before removing
-			if _, err := os.Stat(p.configPath); err == nil {
-				_ = os.Remove(p.configPath)
-			}
-		}
+	if p.configPath != "" && p.configPath != GetConfigPath() {
+		_ = os.Remove(p.configPath)
 	}
 
-	return p.cmd.Process.Signal(syscall.SIGTERM)
+	err := child.Signal(syscall.SIGTERM)
+	p.mu.Unlock()
+	if err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return err
+	}
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return nil
+	case <-timer.C:
+		if err := child.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			return err
+		}
+	}
+	timer.Reset(3 * time.Second)
+	select {
+	case <-done:
+		return nil
+	case <-timer.C:
+		return errors.New("timed out waiting for xray to stop")
+	}
 }
 
 // writeCrashReport writes a crash report to the binary folder with a timestamped filename.

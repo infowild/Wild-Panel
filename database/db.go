@@ -8,8 +8,11 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net/url"
 	"os"
 	"path"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -453,16 +456,38 @@ func InitDBWith(dbPath string, prepare func(*gorm.DB) error) (err error) {
 // the panel owns. A busy timeout tolerates the panel writing concurrently; a missing
 // key yields ("", nil).
 func GetSettingValue(dbPath, key string) (string, error) {
-	rdb, err := gorm.Open(sqlite.Open(dbPath+"?_busy_timeout=3000"), &gorm.Config{Logger: logger.Discard})
-	if err != nil {
-		return "", err
-	}
-	if sqlDB, e := rdb.DB(); e == nil {
-		defer sqlDB.Close()
-	}
 	var value string
-	err = rdb.Raw("SELECT value FROM settings WHERE key = ?", key).Scan(&value).Error
+	err := ReadExistingDB(dbPath, func(db *gorm.DB) error {
+		return db.Raw("SELECT value FROM settings WHERE key = ?", key).Scan(&value).Error
+	})
 	return value, err
+}
+
+// ReadExistingDB runs a read against an existing database without installing it
+// as the process-wide DB or running migrations.
+func ReadExistingDB(dbPath string, read func(*gorm.DB) error) error {
+	abs, err := filepath.Abs(dbPath)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(abs); err != nil {
+		return err
+	}
+	uriPath := filepath.ToSlash(abs)
+	if runtime.GOOS == "windows" && filepath.VolumeName(abs) != "" && !strings.HasPrefix(uriPath, "/") {
+		uriPath = "/" + uriPath
+	}
+	dsn := (&url.URL{Scheme: "file", Path: uriPath, RawQuery: "mode=ro&_busy_timeout=3000"}).String()
+	rdb, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		return err
+	}
+	sqlDB, err := rdb.DB()
+	if err != nil {
+		return err
+	}
+	defer sqlDB.Close()
+	return read(rdb)
 }
 
 // CloseDB closes the database connection if it exists.

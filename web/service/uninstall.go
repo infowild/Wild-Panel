@@ -1,6 +1,7 @@
 package service
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,8 +13,10 @@ import (
 	"github.com/mhsanaei/3x-ui/v2/backend"
 	"github.com/mhsanaei/3x-ui/v2/config"
 	"github.com/mhsanaei/3x-ui/v2/database"
+	"github.com/mhsanaei/3x-ui/v2/database/model"
 	"github.com/mhsanaei/3x-ui/v2/logger"
 	"github.com/mhsanaei/3x-ui/v2/xray"
+	"gorm.io/gorm"
 )
 
 // MenuScriptPath is where the Wild Panel management menu is installed by
@@ -84,13 +87,7 @@ func Uninstall(opts UninstallOptions) *UninstallReport {
 	stopVpnDaemons(r, opts.ExePath)
 
 	// 2b. Client-side VPN outbound tunnels.
-	var vpnOut VpnOutboundService
-	if tunnels := vpnOut.List(); len(tunnels) > 0 {
-		vpnOut.StopAll()
-		for _, t := range tunnels {
-			r.Removed = append(r.Removed, "vpn outbound tunnel "+t.Tag+" ("+t.Kind+")")
-		}
-	}
+	removeUninstallVpnOutbounds(r, config.GetDBPath())
 
 	// 3. Host ipsec.service (only present on the non-bundled libreswan path).
 	if commandExists("systemctl") {
@@ -119,7 +116,14 @@ func Uninstall(opts UninstallOptions) *UninstallReport {
 	if commandExists("nft") {
 		_ = exec.Command("nft", "delete", "table", "ip", "vpn").Run()
 	}
-	(&NftService{}).CleanupLegacyIptables()
+	var legacyInbounds []*model.Inbound
+	err := database.ReadExistingDB(config.GetDBPath(), func(db *gorm.DB) error {
+		return db.Where("protocol IN ?", []model.Protocol{model.L2TP, model.PPTP}).Find(&legacyInbounds).Error
+	})
+	if err != nil && !os.IsNotExist(err) {
+		r.fail("read legacy firewall inbounds", err)
+	}
+	(&NftService{}).cleanupLegacyIptables(legacyInbounds)
 	if firewalldRunning() {
 		_ = exec.Command("firewall-cmd", "--zone=trusted", "--remove-source="+vpnAddrSpace).Run()
 		_ = exec.Command("firewall-cmd", "--permanent", "--zone=trusted", "--remove-source="+vpnAddrSpace).Run()
@@ -263,6 +267,38 @@ func Uninstall(opts UninstallOptions) *UninstallReport {
 	return r
 }
 
+func removeUninstallVpnOutbounds(r *UninstallReport, dbPath string) {
+	raw, err := readUninstallSetting(dbPath, vpnOutboundsSettingKey)
+	if err != nil {
+		r.fail("read VPN outbound settings", err)
+		return
+	}
+	if strings.TrimSpace(raw) == "" {
+		return
+	}
+	var tunnels []VpnOutboundConfig
+	if err := json.Unmarshal([]byte(raw), &tunnels); err != nil {
+		r.fail("decode VPN outbound settings", err)
+		return
+	}
+	for _, tunnel := range tunnels {
+		name := "vpn outbound tunnel " + tunnel.Tag + " (" + tunnel.Kind + ")"
+		if err := stopVpnOutbound(tunnel); err != nil {
+			r.fail("remove "+name, err)
+			continue
+		}
+		r.Removed = append(r.Removed, name)
+	}
+}
+
+func readUninstallSetting(dbPath, key string) (string, error) {
+	value, err := database.GetSettingValue(dbPath, key)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	return value, err
+}
+
 func removePanelSystemdUnits(r *UninstallReport, exePath string) {
 	var sd SystemdService
 	seen := map[string]bool{}
@@ -284,7 +320,7 @@ func removePanelSystemdUnits(r *UninstallReport, exePath string) {
 	}
 	remove("wild-panel")
 	remove("vpn-ui")
-	if name, err := database.GetSettingValue(config.GetDBPath(), "systemdServiceName"); err == nil {
+	if name, err := readUninstallSetting(config.GetDBPath(), "systemdServiceName"); err == nil {
 		remove(name)
 	}
 	matches, _ := filepath.Glob("/etc/systemd/system/*.service")
@@ -305,7 +341,7 @@ func cleanupUfwPanelRules(r *UninstallReport) {
 	if !commandExists("ufw") {
 		return
 	}
-	if port, err := database.GetSettingValue(config.GetDBPath(), "webPort"); err == nil {
+	if port, err := readUninstallSetting(config.GetDBPath(), "webPort"); err == nil {
 		port = strings.Trim(strings.TrimSpace(port), `"`)
 		if port != "" {
 			if err := exec.Command("ufw", "--force", "delete", "allow", port+"/tcp").Run(); err == nil {

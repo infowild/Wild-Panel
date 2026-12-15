@@ -3,6 +3,7 @@ package xray
 import (
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/mhsanaei/3x-ui/v2/logger"
 )
@@ -14,11 +15,20 @@ func NewLogWriter() *LogWriter {
 
 // LogWriter processes and filters log output from the Xray process, handling crash detection and message filtering.
 type LogWriter struct {
+	mu       sync.Mutex
 	lastLine string
+}
+
+func (lw *LogWriter) lastLogLine() string {
+	lw.mu.Lock()
+	defer lw.mu.Unlock()
+	return lw.lastLine
 }
 
 // Write processes and filters log output from the Xray process, handling crash detection and message filtering.
 func (lw *LogWriter) Write(m []byte) (n int, err error) {
+	lw.mu.Lock()
+	defer lw.mu.Unlock()
 	crashRegex := regexp.MustCompile(`(?i)(panic|exception|stack trace|fatal error)`)
 
 	// Convert the data to a string

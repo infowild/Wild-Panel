@@ -20,7 +20,6 @@ import (
 
 	"github.com/mhsanaei/3x-ui/v2/config"
 	"github.com/mhsanaei/3x-ui/v2/logger"
-	"github.com/mhsanaei/3x-ui/v2/util/common"
 	"github.com/mhsanaei/3x-ui/v2/web/controller"
 	"github.com/mhsanaei/3x-ui/v2/web/job"
 	"github.com/mhsanaei/3x-ui/v2/web/locale"
@@ -573,6 +572,7 @@ func (s *Server) Start() (err error) {
 
 // Stop gracefully shuts down the web server, stops Xray, RADIUS, cron jobs, and Telegram bot.
 func (s *Server) Stop() error {
+	err := network.ShutdownHTTP(s.httpServer, s.listener)
 	s.cancel()
 	// Terminate the supervised VPN daemons (openvpn/xl2tpd/pptpd) so they die
 	// with the panel rather than orphaning.
@@ -595,15 +595,7 @@ func (s *Server) Stop() error {
 	if s.wsHub != nil {
 		s.wsHub.Stop()
 	}
-	var err1 error
-	var err2 error
-	if s.httpServer != nil {
-		err1 = s.httpServer.Shutdown(s.ctx)
-	}
-	if s.listener != nil {
-		err2 = s.listener.Close()
-	}
-	return common.Combine(err1, err2)
+	return err
 }
 
 // GetCtx returns the server's context for cancellation and deadline management.

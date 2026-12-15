@@ -1144,7 +1144,7 @@ func (s *InboundService) AddInbound(inbound *model.Inbound) (*model.Inbound, boo
 			// same flag.
 			needRestart = true
 		} else {
-			s.xrayApi.Init(p.GetAPIPort())
+			s.xrayApi.Init(xrayAPIPort())
 			inboundJson, err1 := json.MarshalIndent(inbound.GenXrayInboundConfig(), "", "  ")
 			if err1 != nil {
 				logger.Debug("Unable to marshal inbound config:", err1)
@@ -1191,7 +1191,7 @@ func (s *InboundService) DelInbound(id int) (bool, error) {
 	if existing.NodeId == 0 {
 		result := db.Model(model.Inbound{}).Select("tag").Where("id = ? and enable = ?", id, true).First(&tag)
 		if result.Error == nil {
-			s.xrayApi.Init(p.GetAPIPort())
+			s.xrayApi.Init(xrayAPIPort())
 			err1 := s.xrayApi.DelInbound(tag)
 			if err1 == nil {
 				logger.Debug("Inbound deleted by api:", tag)
@@ -1457,7 +1457,7 @@ func (s *InboundService) UpdateInbound(inbound *model.Inbound) (*model.Inbound, 
 			MarkDirtyForInbound(&model.Inbound{NodeId: prevNodeId})
 		}
 	} else {
-		s.xrayApi.Init(p.GetAPIPort())
+		s.xrayApi.Init(xrayAPIPort())
 		if s.xrayApi.DelInbound(tag) == nil {
 			logger.Debug("Old inbound deleted by api:", tag)
 		}
@@ -1746,7 +1746,7 @@ func (s *InboundService) AddInboundClient(data *model.Inbound) (bool, error) {
 
 	needRestart := false
 	if oldInbound.NodeId == 0 {
-		s.xrayApi.Init(p.GetAPIPort())
+		s.xrayApi.Init(xrayAPIPort())
 		for _, client := range clients {
 			if len(client.Email) > 0 {
 				s.AddClientStat(tx, data.Id, &client)
@@ -2192,7 +2192,7 @@ func (s *InboundService) delInboundClient(inboundId int, clientId string, allowH
 			return false, err
 		}
 		if needApiDel && notDepleted && oldInbound.NodeId == 0 {
-			s.xrayApi.Init(p.GetAPIPort())
+			s.xrayApi.Init(xrayAPIPort())
 			err1 := s.xrayApi.RemoveUser(oldInbound.Tag, email)
 			if err1 == nil {
 				logger.Debug("Client deleted by api:", email)
@@ -2415,7 +2415,7 @@ func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId strin
 	}
 	needRestart := false
 	if len(oldEmail) > 0 {
-		s.xrayApi.Init(p.GetAPIPort())
+		s.xrayApi.Init(xrayAPIPort())
 		if oldClients[clientIndex].Enable {
 			err1 := s.xrayApi.RemoveUser(oldInbound.Tag, oldEmail)
 			if err1 == nil {
@@ -2476,12 +2476,12 @@ type BulkClientTarget struct {
 // many inbounds. Op is one of addDays/subDays/addTraffic/subTraffic/enable/disable.
 // Days is used by the day ops; AmountBytes by the traffic ops.
 type BulkClientUpdateRequest struct {
-	Op            string             `json:"op"`
-	Days          int64              `json:"days"`
-	AmountBytes   int64              `json:"amountBytes"`
-	SkipFirstUse  bool               `json:"skipFirstUse"`
-	SkipUnlimited bool               `json:"skipUnlimited"`
-	SkipDisabled  bool               `json:"skipDisabled"`
+	Op            string `json:"op"`
+	Days          int64  `json:"days"`
+	AmountBytes   int64  `json:"amountBytes"`
+	SkipFirstUse  bool   `json:"skipFirstUse"`
+	SkipUnlimited bool   `json:"skipUnlimited"`
+	SkipDisabled  bool   `json:"skipDisabled"`
 	// SequesterLast: when a delete would empty the inbound, replace the last
 	// client with a disabled hold stub instead of skipping it. Reseller deletes
 	// need this; an admin's bulk delete still keeps one live client.
@@ -2897,7 +2897,7 @@ func (s *InboundService) addInboundTraffic(tx *gorm.DB, traffics []*xray.Traffic
 func (s *InboundService) addClientTraffic(tx *gorm.DB, traffics []*xray.ClientTraffic) (err error) {
 	if len(traffics) == 0 {
 		// Empty onlineUsers
-		if p != nil {
+		if p := xrayProcess.Load(); p != nil {
 			p.SetOnlineClients(make([]string, 0))
 		}
 		return nil
@@ -2920,7 +2920,7 @@ func (s *InboundService) addClientTraffic(tx *gorm.DB, traffics []*xray.ClientTr
 	// longer have a client_traffics row, so nobody measurable is online, and leaving
 	// early stranded the PREVIOUS tick's list as the panel's answer forever.
 	if len(dbClientTraffics) == 0 {
-		if p != nil {
+		if p := xrayProcess.Load(); p != nil {
 			p.SetOnlineClients(make([]string, 0))
 		}
 		return nil
@@ -2980,7 +2980,7 @@ func (s *InboundService) addClientTraffic(tx *gorm.DB, traffics []*xray.ClientTr
 	// Set onlineUsers. Nil-checked like the empty-traffics path above: the VPN
 	// protocols report traffic through this same tick even when Xray never started,
 	// and an unguarded call there takes the whole traffic job down.
-	if p != nil {
+	if p := xrayProcess.Load(); p != nil {
 		p.SetOnlineClients(onlineClients)
 	}
 
@@ -3142,7 +3142,7 @@ func (s *InboundService) autoRenewClients(tx *gorm.DB) (bool, int64, error) {
 			return false, 0, err
 		}
 	}
-	if p != nil {
+	if p := xrayProcess.Load(); p != nil {
 		err1 = s.xrayApi.Init(p.GetAPIPort())
 		if err1 != nil {
 			return true, int64(len(traffics)), nil
@@ -3162,7 +3162,7 @@ func (s *InboundService) disableInvalidInbounds(tx *gorm.DB) (bool, int64, error
 	now := time.Now().Unix() * 1000
 	needRestart := false
 
-	if p != nil {
+	if p := xrayProcess.Load(); p != nil {
 		var tags []string
 		err := tx.Table("inbounds").
 			Select("inbounds.tag").
@@ -3199,7 +3199,7 @@ func (s *InboundService) disableInvalidClients(tx *gorm.DB) (bool, int64, []stri
 	var pptpDisabledEmails []string
 	var ovpnDisabledEmails []string
 
-	if p != nil {
+	if p := xrayProcess.Load(); p != nil {
 		var results []struct {
 			Tag      string
 			Email    string
@@ -3716,7 +3716,7 @@ func (s *InboundService) ResetClientTraffic(id int, clientEmail string) (bool, e
 		}
 		for _, client := range clients {
 			if client.Email == clientEmail && client.Enable {
-				s.xrayApi.Init(p.GetAPIPort())
+				s.xrayApi.Init(xrayAPIPort())
 				cipher := ""
 				if string(inbound.Protocol) == "shadowsocks" {
 					var oldSettings map[string]any
@@ -4557,6 +4557,7 @@ func (s *InboundService) GetOnlineClients() []string {
 	// Nil-checked like the other p accesses: Xray may never have started (a
 	// VPN-only deployment, or a failed core), and an unguarded deref panics the
 	// request rather than reporting an empty list.
+	p := xrayProcess.Load()
 	if p == nil {
 		return []string{}
 	}

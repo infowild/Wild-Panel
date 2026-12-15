@@ -204,7 +204,7 @@ func writeCharonConf() error {
 	b.WriteString("        }\n")
 	b.WriteString("    }\n")
 	b.WriteString("    plugins {\n")
-	b.WriteString(fmt.Sprintf("        include %s/charon/*.conf\n", backend.StrongswanDefaultConfDir))
+	writeCharonPluginDefaults(&b)
 	b.WriteString("        eap-radius {\n")
 	b.WriteString("            accounting = yes\n")
 	b.WriteString("            accounting_interval = 300\n")
@@ -233,6 +233,13 @@ func writeCharonConf() error {
 	_ = os.MkdirAll(swanctlX509CA, 0755)
 	_ = os.MkdirAll(swanctlPrivate, 0700)
 	return os.WriteFile(swanctlDir+"/swanctl.conf", []byte("include conf.d/*.conf\n"), 0600)
+}
+
+func writeCharonPluginDefaults(b *strings.Builder) {
+	fmt.Fprintf(b, "        include %s/charon/*.conf\n", backend.StrongswanDefaultConfDir)
+	// On a directly attached subnet, bypass-lan can override transport-mode
+	// ESP and send the server's L2TP replies as plain UDP.
+	b.WriteString("        bypass-lan {\n            load = no\n        }\n")
 }
 
 // ensureCharonRunning extracts/links the strongswan bundle and starts the shared charon

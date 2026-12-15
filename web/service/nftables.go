@@ -1088,6 +1088,12 @@ func (s *NftService) CollectAndResetTraffic(byProto map[string]map[string]string
 // CleanupLegacyIptables removes old iptables rules left from the pre-nftables implementation.
 // All commands are idempotent (silent failure if rules don't exist).
 func (s *NftService) CleanupLegacyIptables() {
+	l2tpInbounds, _ := (&L2tpService{}).GetL2tpInbounds()
+	pptpInbounds, _ := (&PptpService{}).GetPptpInbounds()
+	s.cleanupLegacyIptables(append(l2tpInbounds, pptpInbounds...))
+}
+
+func (s *NftService) cleanupLegacyIptables(inbounds []*model.Inbound) {
 	// Remove L2TP_ACCT chain
 	s.runCmd("iptables", "-t", "mangle", "-D", "PREROUTING", "-j", "L2TP_ACCT")
 	s.runCmd("iptables", "-t", "mangle", "-D", "POSTROUTING", "-j", "L2TP_ACCT")
@@ -1108,23 +1114,17 @@ func (s *NftService) CleanupLegacyIptables() {
 	l2tp := L2tpService{}
 	pptp := PptpService{}
 
-	l2tpInbounds, _ := l2tp.GetL2tpInbounds()
-	for _, inbound := range l2tpInbounds {
-		subnet := l2tp.GetSubnetForInbound(inbound)
-		port := l2tp.GetTproxyPort(inbound)
-		src := fmt.Sprintf("%s.0/24", subnet)
-		s.runCmd("iptables", "-t", "mangle", "-D", "PREROUTING",
-			"-s", src, "-p", "tcp", "-m", "mark", "!", "--mark", "255",
-			"-j", "TPROXY", "--on-port", fmt.Sprintf("%d", port), "--tproxy-mark", "1/1")
-		s.runCmd("iptables", "-t", "mangle", "-D", "PREROUTING",
-			"-s", src, "-p", "udp", "-m", "mark", "!", "--mark", "255",
-			"-j", "TPROXY", "--on-port", fmt.Sprintf("%d", port), "--tproxy-mark", "1/1")
-	}
-
-	pptpInbounds, _ := pptp.GetPptpInbounds()
-	for _, inbound := range pptpInbounds {
-		subnet := pptp.GetSubnetForInbound(inbound)
-		port := pptp.GetTproxyPort(inbound)
+	for _, inbound := range inbounds {
+		var subnet string
+		var port int
+		switch inbound.Protocol {
+		case model.L2TP:
+			subnet, port = l2tp.GetSubnetForInbound(inbound), l2tp.GetTproxyPort(inbound)
+		case model.PPTP:
+			subnet, port = pptp.GetSubnetForInbound(inbound), pptp.GetTproxyPort(inbound)
+		default:
+			continue
+		}
 		src := fmt.Sprintf("%s.0/24", subnet)
 		s.runCmd("iptables", "-t", "mangle", "-D", "PREROUTING",
 			"-s", src, "-p", "tcp", "-m", "mark", "!", "--mark", "255",
