@@ -236,3 +236,33 @@ func TestCancelPanelUpdateGating(t *testing.T) {
 		}
 	})
 }
+
+func TestVerifyPanelBinaryRunnable(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		command string
+		wantErr string
+	}{
+		{name: "valid version", command: "printf '2.0.30\\n'"},
+		{name: "loader error", command: "echo 'CPU ISA level is lower than required' >&2; exit 127", wantErr: "CPU ISA level is lower than required"},
+		{name: "missing version", command: "echo 'unexpected output'", wantErr: "did not report a version number"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if os.PathSeparator == '\\' {
+				t.Skip("version probe fixture uses a POSIX shell")
+			}
+			path := filepath.Join(t.TempDir(), "panel.new")
+			if err := os.WriteFile(path, []byte("#!/bin/sh\n"+tc.command+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			err := VerifyPanelBinaryRunnable(path)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("probe returned %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}

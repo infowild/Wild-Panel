@@ -1238,6 +1238,12 @@ func runUpdate() {
 		os.Exit(1)
 	}
 
+	if err := service.VerifyPanelBinaryRunnable(tmp); err != nil {
+		_ = os.Remove(tmp)
+		fmt.Fprintln(os.Stderr, "Update aborted before replacing the current binary:", err)
+		os.Exit(1)
+	}
+
 	// The DB comes FIRST, before the swap, so the restore point predates any
 	// migration the new binary may run on its first start.
 	backup, err := backupPanelDBForUpdate(upd.Current)

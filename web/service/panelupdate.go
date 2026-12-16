@@ -378,6 +378,11 @@ func (s *ServerService) UpdatePanel() error {
 		return err
 	}
 
+	if err := VerifyPanelBinaryRunnable(tmp); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("update aborted before replacing the current binary: %w", err)
+	}
+
 	// A cancel can land between the download returning and the hook being dropped
 	// below. ctx is not consulted anywhere after DownloadPanelBinary, so without
 	// this the user would get an HTTP success for their cancel and be updated
@@ -584,6 +589,14 @@ func IsCompatibleBinary(path string) bool {
 		return false
 	}
 	return true
+}
+
+// VerifyPanelBinaryRunnable probes a checksum-verified release before replacing
+// the installed binary. A matching ELF machine alone cannot check CPU features
+// or shared library requirements.
+func VerifyPanelBinaryRunnable(path string) error {
+	_, err := panelBinaryVersion(path)
+	return err
 }
 
 // backupPanelDB persists a standalone SQLite snapshot before an in-panel update.

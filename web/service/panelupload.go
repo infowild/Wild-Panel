@@ -332,7 +332,7 @@ func StagePanelBinaryFromURL(rawURL string) (StagedPanelInfo, error) {
 // info parse, and a -v probe that execs it), and reporting a download through all of
 // that shows a bar frozen at 99% with the speed decaying to zero.
 type phaseFlipReader struct {
-	r      io.Reader
+	r       io.Reader
 	flipped bool
 }
 
@@ -474,16 +474,19 @@ func panelBinaryVersion(path string) (string, error) {
 	// panel's own variables (VPNUI_*) should not steer a stranger's binary.
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
 	cmd.Dir = filepath.Dir(path)
-	var out cappedBuffer
-	out.max = panelVersionProbeMaxOut
+	out := cappedBuffer{max: panelVersionProbeMaxOut}
+	stderr := cappedBuffer{max: panelVersionProbeMaxOut}
 	cmd.Stdout = &out
-	cmd.Stderr = io.Discard
+	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			return "", errors.New("that binary did not answer with a version (it hung), so it is not a vpn-ui build")
 		}
-		return "", errors.New("that binary could not be run to read its version, so it is not a usable vpn-ui build")
+		if detail := strings.TrimSpace(stderr.buf.String()); detail != "" {
+			return "", fmt.Errorf("the binary cannot run on this host: %s", detail)
+		}
+		return "", fmt.Errorf("the binary cannot run on this host: %w", err)
 	}
 
 	// First line only. -v prints the version and exits, so anything after it is noise

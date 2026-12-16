@@ -25,8 +25,12 @@ concurrency:
 
 jobs:
   build-and-publish:
-    runs-on: ubuntu-latest
+    # Keep cgo and the C runtime startup objects on the x86-64 baseline.
+    # ubuntu-latest moved to 26.04 and produced a binary requiring x86-64-v3.
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
+    env:
+      GOAMD64: v1
     steps:
       - name: Checkout (with submodules)
         uses: actions/checkout@v6
@@ -75,7 +79,7 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      # ubuntu-latest already ships gcc. A stalled `apt-get update` hung the
+      # The Ubuntu runner already ships gcc. A stalled `apt-get update` hung the
       # v2.0.20 run for 33 minutes until it was cancelled; skip apt when the
       # toolchain is already there.
       - name: Install build deps (cgo / sqlite)
@@ -153,6 +157,11 @@ jobs:
           # Sanity: ELF amd64
           file build/out/wild-panel-amd64 | tee /tmp/file-out.txt
           grep -qi 'ELF' /tmp/file-out.txt
+          readelf --notes --wide build/out/wild-panel-amd64 > /tmp/binary-notes.txt
+          if grep -E 'x86 ISA needed:.*x86-64-v[234]' /tmp/binary-notes.txt; then
+            echo "error: the release executable requires more than baseline x86-64" >&2
+            exit 1
+          fi
 
           # Dump the binary's strings ONCE, then grep the dump.
           #

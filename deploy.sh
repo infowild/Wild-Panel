@@ -34,7 +34,7 @@ BACKUP_DIR="$DEST_DIR/backups"
 CERT_DIR="$DEST_DIR/cert"
 DOMAIN="${DEPLOY_DOMAIN:-}"
 EMAIL="${DEPLOY_EMAIL:-}"
-PANEL_VERSION="2.0.28"
+PANEL_VERSION="2.0.30"
 GITHUB_URL="https://github.com/$REPO"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
@@ -521,6 +521,10 @@ if command -v file >/dev/null 2>&1; then
 else
     [[ "$(head -c4 "$tmp")" == $'\x7fELF' ]] || die "downloaded file is not an ELF binary."
 fi
+# Probe the staged binary before stopping a working service or touching its DB.
+chmod 0755 "$tmp"
+panel_version="$(timeout 15 "$tmp" -v)" || die "The staged binary cannot run on this host. The installed binary was kept."
+[[ "$panel_version" =~ ^v?[0-9]+(\.[0-9]+)+$ ]] || die "The staged binary did not report a Wild Panel version."
 if [[ -z "$LOCAL_BIN" ]]; then
     ok "downloaded $(fmt_bytes "$DL_BYTES") in $(fmt_time "$DL_SECS")  (avg $(fmt_bytes "$DL_RATE")/s)"
 fi
@@ -565,7 +569,6 @@ if [[ "$MODE" == "update" && -n "$db_src" ]]; then
     ok "backed up DB -> $backup"
 fi
 
-chmod +x "$tmp"
 mv -f "$tmp" "$DEST"
 trap - EXIT
 ok "installed -> $DEST"
