@@ -243,6 +243,8 @@
 "customGeoErrUpdateAllIncomplete" = "Не вдалося оновити один або кілька користувацьких джерел"
 
 [pages.inbounds]
+accountDeviceLimit = "Ліміт пристроїв облікового запису"
+accountDeviceLimitHelp = "Порожнє значення або 0 успадковує ліміт вхідного підключення. Зменшення ліміту відкликає ключі зайвих пристроїв."
 "totalUsers" = "Всього користувачів"
 "exportTxt" = "Export TXT"
 "exportPdf" = "Export PDF"

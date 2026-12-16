@@ -140,8 +140,13 @@ secrets {{
         "  [ -n \"$CH\" ] && setsid \"$CH\" >/var/log/gre-charon.log 2>&1 & "
         "  sleep 3; "
         "fi; swanctl --stats 2>&1 | head -5")
-    _, load = client.sh("swanctl --load-all 2>&1")
-    _, init = client.sh("swanctl --initiate --child gre 2>&1")
+    # Some client distributions do not include conf.d in swanctl.conf.
+    load_rc, load = client.sh(f"swanctl --load-all --file {SWAN_CONF} 2>&1")
+    if load_rc:
+        return False, f"daemon:\n{daemon}\nswanctl --load-all:\n{load}"
+    init_rc, init = client.sh("swanctl --initiate --child gre 2>&1")
+    if init_rc:
+        return False, f"daemon:\n{daemon}\nswanctl --load-all:\n{load}\ninitiate:\n{init}"
     ok = False
     sas = ""
     deadline = time.monotonic() + 30

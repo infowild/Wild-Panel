@@ -243,6 +243,8 @@
 "customGeoErrUpdateAllIncomplete" = "Một hoặc nhiều nguồn geo tùy chỉnh không cập nhật được"
 
 [pages.inbounds]
+accountDeviceLimit = "Giới hạn thiết bị của tài khoản"
+accountDeviceLimitHelp = "Để trống hoặc nhập 0 để kế thừa giới hạn của inbound. Giảm giới hạn sẽ thu hồi khóa của thiết bị vượt mức."
 "totalUsers" = "Tổng người dùng"
 "exportTxt" = "Export TXT"
 "exportPdf" = "Export PDF"

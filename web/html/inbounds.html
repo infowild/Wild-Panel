@@ -60,7 +60,7 @@
               </div>
               <span class="ib-ops-sep ib-ops-sep--soft" aria-hidden="true"></span>
               <div class="ib-ops-item ib-ops-item--muted">
-                <span class="ib-ops-val num">[[ SizeFormatter.sizeFormat(total.allTime) ]]</span>
+                <span class="ib-ops-val num">[[ SizeFormatter.sizeFormat(RESELLER.isReseller ? resellerBalance.lifetimeUsageBytes : total.allTime) ]]</span>
                 <span class="ib-ops-lab">{{ i18n "pages.inbounds.allTimeTrafficUsage" }}</span>
               </div>
               <div class="ib-ops-extra" v-if="total.expiring.length || total.depleted.length || total.deactive.length">
@@ -1435,6 +1435,7 @@
         allowanceBytes: Number(RESELLER.allowanceBytes) || 0,
         spentBytes: Number(RESELLER.spentBytes) || 0,
         availableBytes: Number(RESELLER.availableBytes) || 0,
+        lifetimeUsageBytes: Number(RESELLER.lifetimeUsageBytes) || 0,
       },
       bulkOps: {
         visible: false,
@@ -1471,6 +1472,7 @@
         await this.getOnlineUsers();
 
         this.setInbounds(msg.obj);
+        await this.refreshResellerBalance();
         setTimeout(() => {
           this.refreshing = false;
         }, 500);
@@ -1496,6 +1498,7 @@
             allowanceBytes: Number(bal.allowanceBytes) || 0,
             spentBytes: Number(bal.spentBytes) || 0,
             availableBytes: Number(bal.availableBytes) || 0,
+            lifetimeUsageBytes: Number(bal.lifetimeUsageBytes) || 0,
           };
         } catch (e) {
           console.warn('reseller balance refresh failed', e);
@@ -3078,6 +3081,7 @@
           if (payload && Array.isArray(payload)) {
             // Use setInbounds to properly convert to DBInbound objects with methods
             this.setInbounds(payload);
+            this.refreshResellerBalance();
           }
         });
 

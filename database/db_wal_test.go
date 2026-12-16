@@ -77,3 +77,39 @@ func TestExportSnapshot(t *testing.T) {
 		t.Fatalf("snapshot is not a SQLite file: len=%d prefix=%q", len(raw), raw[:min(16, len(raw))])
 	}
 }
+
+func TestResellerLifetimeUsageMigrationUsesExistingMeterOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vpn-ui.db")
+	if err := InitDB(path); err != nil {
+		t.Fatal(err)
+	}
+	db := GetDB()
+	if err := db.Exec("ALTER TABLE reseller_profiles DROP COLUMN lifetime_usage_bytes").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO reseller_profiles (user_id, usage_bytes) VALUES (19, 700)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := InitDB(path); err != nil {
+		t.Fatal(err)
+	}
+	db = GetDB()
+	check := func() {
+		t.Helper()
+		var total int64
+		if err := db.Raw("SELECT lifetime_usage_bytes FROM reseller_profiles WHERE user_id = ?", 19).Scan(&total).Error; err != nil {
+			t.Fatal(err)
+		}
+		if total != 700 {
+			t.Fatalf("migrated lifetime usage = %d, want 700", total)
+		}
+	}
+	check()
+	if err := db.Exec("UPDATE reseller_profiles SET usage_bytes = 0 WHERE user_id = ?", 19).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := initModels(db); err != nil {
+		t.Fatal(err)
+	}
+	check()
+}

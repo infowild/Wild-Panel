@@ -381,6 +381,8 @@
 "getConfigError" = "An error occurred while retrieving the config file."
 
 [pages.inbounds]
+accountDeviceLimit = "Account device limit"
+accountDeviceLimitHelp = "Blank or 0 inherits the inbound limit. Lowering the limit revokes the extra device keys."
 "totalUsers" = "Total Users"
 "clientGroup" = "Group"
 "clientGroupPlaceholder" = "Optional label (VIP, customer-a, …)"

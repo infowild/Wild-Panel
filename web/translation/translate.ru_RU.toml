@@ -243,6 +243,8 @@
 "getConfigError" = "Произошла ошибка при получении конфигурационного файла"
 
 [pages.inbounds]
+accountDeviceLimit = "Лимит устройств аккаунта"
+accountDeviceLimitHelp = "Пустое значение или 0 наследует лимит входящего подключения. При снижении лимита ключи лишних устройств отзываются."
 "totalUsers" = "Всего пользователей"
 "exportTxt" = "Export TXT"
 "exportPdf" = "Export PDF"

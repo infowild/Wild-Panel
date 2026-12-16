@@ -243,6 +243,8 @@
 "customGeoErrUpdateAllIncomplete" = "Satu atau lebih sumber geo kustom gagal diperbarui"
 
 [pages.inbounds]
+accountDeviceLimit = "Batas perangkat akun"
+accountDeviceLimitHelp = "Kosong atau 0 mengikuti batas inbound. Menurunkan batas mencabut kunci perangkat yang melebihinya."
 "totalUsers" = "Total pengguna"
 "exportTxt" = "Export TXT"
 "exportPdf" = "Export PDF"

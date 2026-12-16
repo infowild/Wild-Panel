@@ -58,6 +58,12 @@ func initModels(db *gorm.DB) error {
 			return err
 		}
 	}
+	// Existing profiles start from their last recorded meter value. A NULL
+	// lifetime value identifies rows created before this column was added.
+	if err := db.Model(&model.ResellerProfile{}).Where("lifetime_usage_bytes IS NULL").
+		UpdateColumn("lifetime_usage_bytes", gorm.Expr("COALESCE(usage_bytes, 0)")).Error; err != nil {
+		return err
+	}
 	return nil
 }
 

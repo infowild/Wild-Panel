@@ -466,8 +466,18 @@
                             </span>
                         </span>
                     </div>
+                    <div class="wcl-usage__foot">
+                        <span>{{ i18n "pages.inbounds.allTimeTraffic" }}</span>
+                        <span class="num">[[ SizeFormatter.sizeFormat(clientStats.allTime || (clientStats.up + clientStats.down)) ]]</span>
+                    </div>
                 </div>
                 <a-form class="wpc-form" :colon="false" layout="vertical">
+                    <a-form-item v-if="inbound.protocol === Protocols.WGC || inbound.protocol === Protocols.AWG"
+                                 label='{{ i18n "pages.inbounds.accountDeviceLimit" }}'>
+                        <a-input-number v-model.number="client.userLimit" :min="0" :max="64"></a-input-number>
+                        <div class="ant-form-extra">{{ i18n "pages.inbounds.accountDeviceLimitHelp" }}</div>
+                    </a-form-item>
+
                     <a-form-item>
                         <template slot="label">
                             <a-tooltip>

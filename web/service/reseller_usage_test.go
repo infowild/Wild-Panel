@@ -25,7 +25,7 @@ func seedResellerUsage(t *testing.T) (*model.User, *model.User, *xray.ClientTraf
 	}
 	if err := db.Create(&model.ResellerProfile{
 		UserId: reseller.Id, CreatedBy: admin.Id,
-		AllowanceBytes: 5000, SpentBytes: 3000, UsageBytes: 700,
+		AllowanceBytes: 5000, SpentBytes: 3000, UsageBytes: 700, LifetimeUsageBytes: 700,
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -192,5 +192,36 @@ func TestResetResellerUsageRespectsManagerScope(t *testing.T) {
 	}
 	if profile.UsageBytes != 700 {
 		t.Fatalf("unauthorized reset changed usage_bytes to %d", profile.UsageBytes)
+	}
+}
+
+func TestResellerLifetimeUsageSurvivesMeterResetAndAccountDeletion(t *testing.T) {
+	admin, reseller, client := seedResellerUsage(t)
+	svc := &ResellerService{}
+	db := database.GetDB()
+	if err := addResellerUsage(db, map[string]int64{client.Email: 125}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ResetUsage(admin, reseller.Id); err != nil {
+		t.Fatal(err)
+	}
+	if err := addResellerUsage(db, map[string]int64{client.Email: 25}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Where("email = ?", client.Email).Delete(&model.ResellerClient{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got := svc.BalanceFor(reseller).LifetimeUsageBytes; got != 850 {
+		t.Fatalf("lifetime usage = %d, want 850", got)
+	}
+	if got := svc.BalanceFor(admin).LifetimeUsageBytes; got != 0 {
+		t.Fatalf("non-reseller balance exposed lifetime usage: %d", got)
+	}
+	profile, err := svc.ProfileFor(reseller.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profile.UsageBytes != 25 || profile.AllowanceBytes != 5000 || profile.SpentBytes != 3000 {
+		t.Fatalf("unexpected resettable meter or balance: %+v", profile)
 	}
 }

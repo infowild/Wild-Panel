@@ -243,6 +243,8 @@
 "customGeoErrUpdateAllIncomplete" = "有一個或多個自訂 geo 來源更新失敗"
 
 [pages.inbounds]
+accountDeviceLimit = "帳號裝置上限"
+accountDeviceLimitHelp = "留空或填 0 將繼承入站上限。降低上限會撤銷超出上限的裝置金鑰。"
 "totalUsers" = "使用者總數"
 "exportTxt" = "Export TXT"
 "exportPdf" = "Export PDF"

@@ -5,6 +5,7 @@ package service
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -1018,6 +1019,27 @@ func (s *InboundService) validateInboundConfig(inbound *model.Inbound) error {
 	return nil
 }
 
+// validateWireGuardPort checks the actual UDP socket before storing a new or moved
+// kernel listener. Keep the current socket when editing an already live inbound.
+func validateWireGuardPort(inbound, previous *model.Inbound) error {
+	if !inbound.Enable || inbound.NodeId != 0 || (inbound.Protocol != model.WGC && inbound.Protocol != model.AWG) {
+		return nil
+	}
+	if inbound.Port < 1 || inbound.Port > 65535 {
+		return fmt.Errorf("WireGuard UDP port must be between 1 and 65535")
+	}
+	if previous != nil && previous.Enable && previous.NodeId == 0 &&
+		previous.Protocol == inbound.Protocol && previous.Port == inbound.Port &&
+		wireGuardKernelListenPort(previous) == inbound.Port {
+		return nil
+	}
+	listener, err := net.ListenUDP("udp", &net.UDPAddr{Port: inbound.Port})
+	if err != nil {
+		return fmt.Errorf("cannot bind WireGuard UDP port %d: %w", inbound.Port, err)
+	}
+	return listener.Close()
+}
+
 func (s *InboundService) AddInbound(inbound *model.Inbound) (*model.Inbound, bool, error) {
 	// Before anything parses the settings, so the emails checked below and the ones
 	// persisted are the same strings.
@@ -1041,6 +1063,14 @@ func (s *InboundService) AddInbound(inbound *model.Inbound) (*model.Inbound, boo
 
 	clients, err := s.GetClients(inbound)
 	if err != nil {
+		return inbound, false, err
+	}
+
+	if err := validateWireGuardClientLimits(inbound.Protocol, inbound.Settings); err != nil {
+		return inbound, false, err
+	}
+
+	if err := validateWireGuardPort(inbound, nil); err != nil {
 		return inbound, false, err
 	}
 
@@ -1293,6 +1323,9 @@ func (s *InboundService) UpdateInbound(inbound *model.Inbound) (*model.Inbound, 
 	if err != nil {
 		return inbound, false, err
 	}
+	if err := validateWireGuardClientLimits(inbound.Protocol, inbound.Settings); err != nil {
+		return inbound, false, err
+	}
 	existEmail, err := s.checkEmailsExistExcludingInbound(updatedClients, inbound.Id)
 	if err != nil {
 		return inbound, false, err
@@ -1321,6 +1354,10 @@ func (s *InboundService) UpdateInbound(inbound *model.Inbound) (*model.Inbound, 
 		return inbound, false, err
 	}
 
+	if err := validateWireGuardPort(inbound, oldInbound); err != nil {
+		return inbound, false, err
+	}
+
 	tag := oldInbound.Tag
 
 	db := database.GetDB()
@@ -1343,6 +1380,7 @@ func (s *InboundService) UpdateInbound(inbound *model.Inbound) (*model.Inbound, 
 	{
 		var oldSettings map[string]any
 		_ = json.Unmarshal([]byte(oldInbound.Settings), &oldSettings)
+		wireGuardClientsByEmail := make(map[string]map[string]any)
 		emailToCreated := map[string]int64{}
 		emailToUpdated := map[string]int64{}
 		if oldSettings != nil {
@@ -1350,6 +1388,9 @@ func (s *InboundService) UpdateInbound(inbound *model.Inbound) (*model.Inbound, 
 				for _, it := range oc {
 					if m, ok2 := it.(map[string]any); ok2 {
 						if email, ok3 := m["email"].(string); ok3 {
+							if (inbound.Protocol == model.WGC || inbound.Protocol == model.AWG) && inbound.Protocol == oldInbound.Protocol {
+								wireGuardClientsByEmail[strings.ToLower(strings.TrimSpace(email))] = m
+							}
 							switch v := m["created_at"].(type) {
 							case float64:
 								emailToCreated[email] = int64(v)
@@ -1374,6 +1415,9 @@ func (s *InboundService) UpdateInbound(inbound *model.Inbound) (*model.Inbound, 
 				for i := range nSlice {
 					if m, ok2 := nSlice[i].(map[string]any); ok2 {
 						email, _ := m["email"].(string)
+						if previous := wireGuardClientsByEmail[strings.ToLower(strings.TrimSpace(email))]; previous != nil {
+							preserveWireGuardClientKeys(m, previous)
+						}
 						if _, ok3 := m["created_at"]; !ok3 {
 							if v, ok4 := emailToCreated[email]; ok4 && v > 0 {
 								m["created_at"] = v
@@ -1606,6 +1650,9 @@ func (s *InboundService) AddInboundClient(data *model.Inbound) (bool, error) {
 		return false, err
 	}
 
+	if len(clients) == 0 {
+		return false, common.NewError("at least one client is required")
+	}
 	var settings map[string]any
 	err = json.Unmarshal([]byte(data.Settings), &settings)
 	if err != nil {
@@ -1635,6 +1682,10 @@ func (s *InboundService) AddInboundClient(data *model.Inbound) (bool, error) {
 
 	oldInbound, err := s.GetInbound(data.Id)
 	if err != nil {
+		return false, err
+	}
+
+	if err := validateWireGuardClientLimits(oldInbound.Protocol, data.Settings); err != nil {
 		return false, err
 	}
 
@@ -2116,7 +2167,7 @@ func (s *InboundService) delInboundClient(inboundId int, clientId string, allowH
 	client_key := clientIdentityKey(oldInbound.Protocol)
 
 	interfaceClients, _ := settings["clients"].([]any)
-	var newClients []any
+	newClients := make([]any, 0, len(interfaceClients))
 	needApiDel := false
 	matched := false
 	for _, client := range interfaceClients {
@@ -2145,7 +2196,7 @@ func (s *InboundService) delInboundClient(inboundId int, clientId string, allowH
 		return false, common.NewError("client not found:", clientId)
 	}
 
-	if len(newClients) == 0 {
+	if len(newClients) == 0 && oldInbound.Protocol != model.WGC && oldInbound.Protocol != model.AWG {
 		if !allowHoldStub {
 			return false, common.NewError("no client remained in Inbound")
 		}
@@ -2248,6 +2299,9 @@ func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId strin
 		return false, err
 	}
 
+	if len(clients) != 1 {
+		return false, common.NewError("exactly one client is required")
+	}
 	var settings map[string]any
 	err = json.Unmarshal([]byte(data.Settings), &settings)
 	if err != nil {
@@ -2258,6 +2312,10 @@ func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId strin
 
 	oldInbound, err := s.GetInbound(data.Id)
 	if err != nil {
+		return false, err
+	}
+
+	if err := validateWireGuardClientLimits(oldInbound.Protocol, data.Settings); err != nil {
 		return false, err
 	}
 
@@ -2366,6 +2424,11 @@ func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId strin
 			newMap["updated_at"] = time.Now().Unix() * 1000
 			if slotPoolProtocol(oldInbound.Protocol) {
 				newMap["slot"] = preservedSlot
+			}
+			if oldInbound.Protocol == model.WGC || oldInbound.Protocol == model.AWG {
+				if previous, ok := settingsClients[clientIndex].(map[string]any); ok {
+					preserveWireGuardClientKeys(newMap, previous)
+				}
 			}
 			interfaceClients[0] = newMap
 		}

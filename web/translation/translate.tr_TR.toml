@@ -243,6 +243,8 @@
 "customGeoErrUpdateAllIncomplete" = "Bir veya daha fazla özel geo kaynağı güncellenemedi"
 
 [pages.inbounds]
+accountDeviceLimit = "Hesabın cihaz sınırı"
+accountDeviceLimitHelp = "Boş veya 0, gelen bağlantının sınırını kullanır. Sınırı düşürmek, fazla cihazların anahtarlarını iptal eder."
 "totalUsers" = "Toplam kullanıcı"
 "exportTxt" = "Export TXT"
 "exportPdf" = "Export PDF"

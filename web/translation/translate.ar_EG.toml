@@ -243,6 +243,8 @@
 "customGeoErrUpdateAllIncomplete" = "تعذر تحديث مصدر واحد أو أكثر من مصادر geo المخصصة"
 
 [pages.inbounds]
+accountDeviceLimit = "حد أجهزة الحساب"
+accountDeviceLimitHelp = "اترك الحقل فارغًا أو استخدم 0 لتطبيق حد الوارد. خفض الحد يلغي مفاتيح الأجهزة الزائدة."
 "totalUsers" = "إجمالي المستخدمين"
 "exportTxt" = "Export TXT"
 "exportPdf" = "Export PDF"

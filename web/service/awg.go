@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -112,13 +113,14 @@ type awgDevice struct {
 // The legacy top-level PrivKey/PubKey/Psk are the pre-per-device shape and are read as
 // device 0 when Devices is empty, so an inbound created before this change keeps working.
 type awgClient struct {
-	Email   string      `json:"email"`
-	Enable  bool        `json:"enable"`
-	PrivKey string      `json:"privKey"`
-	PubKey  string      `json:"pubKey"`
-	Psk     string      `json:"psk"`
-	Devices []awgDevice `json:"devices"`
-	Slot    *int        `json:"slot"` // address-pool slot; nil = fall back to list index
+	Email     string      `json:"email"`
+	Enable    bool        `json:"enable"`
+	PrivKey   string      `json:"privKey"`
+	PubKey    string      `json:"pubKey"`
+	Psk       string      `json:"psk"`
+	Devices   []awgDevice `json:"devices"`
+	UserLimit *int        `json:"userLimit"`
+	Slot      *int        `json:"slot"` // address-pool slot; nil = fall back to list index
 }
 
 // deviceList returns the account's device slots, seeding from the legacy single-keypair
@@ -329,9 +331,14 @@ func (s *AwgService) InitAwg() {
 	}
 }
 
+var awgReconcileMu sync.Mutex
+
 // GenerateAllConfigs reconciles every kernel awg<id> interface to DB state, exactly like
 // WgcService.GenerateAllConfigs but with the obfuscation parameters applied at the device.
 func (s *AwgService) GenerateAllConfigs() error {
+	awgReconcileMu.Lock()
+	defer awgReconcileMu.Unlock()
+
 	inbounds, err := s.GetAwgInbounds()
 	if err != nil {
 		return err
@@ -399,7 +406,7 @@ func (s *AwgService) buildPeers(inbound *model.Inbound, settings *awgSettings, d
 		// single address (not the whole block) is what stops one device from sourcing
 		// another's IP, and gives every device an identity the data plane can tell apart.
 		for d, dev := range client.deviceList() {
-			if d >= len(ips) {
+			if d >= wireGuardClientDeviceCount(len(ips), client.UserLimit) {
 				break // more stored keypairs than the current User Limit allows
 			}
 			if strings.TrimSpace(dev.PubKey) == "" {
@@ -418,15 +425,32 @@ func (s *AwgService) buildPeers(inbound *model.Inbound, settings *awgSettings, d
 				ReplaceAllowedIPs: true,
 				AllowedIPs:        []net.IPNet{*ipNet},
 			}
+			var psk wgtypes.Key
 			if settings.PskEnable && strings.TrimSpace(dev.Psk) != "" {
-				if psk, err := wgtypes.ParseKey(dev.Psk); err == nil {
-					pc.PresharedKey = &psk
+				parsed, err := wgtypes.ParseKey(dev.Psk)
+				if err != nil {
+					continue
 				}
+				psk = parsed
 			}
+			pc.PresharedKey = &psk
 			peers = append(peers, pc)
 		}
 	}
 	return peers
+}
+
+func awgKernelListenPort(id int) int {
+	client, err := wgctrl.New()
+	if err != nil {
+		return 0
+	}
+	defer client.Close()
+	device, err := client.Device(awgIfaceName(id))
+	if err != nil {
+		return 0
+	}
+	return device.ListenPort
 }
 
 // reconcilePeers applies the desired peer set + obfuscation to iface INCREMENTALLY (see
@@ -435,10 +459,10 @@ func (s *AwgService) buildPeers(inbound *model.Inbound, settings *awgSettings, d
 // without disturbing unrelated live sessions.
 func (s *AwgService) reconcilePeers(cl *wgctrl.Client, iface string, priv *wgtypes.Key, port int, obfs awgObfs, desired []wgtypes.PeerConfig) error {
 	dev, derr := cl.Device(iface)
-	curAllowed := make(map[string]string)
+	currentPeers := make(map[string]wgtypes.Peer)
 	if derr == nil && dev != nil {
 		for _, p := range dev.Peers {
-			curAllowed[p.PublicKey.String()] = allowedIPsKey(p.AllowedIPs)
+			currentPeers[p.PublicKey.String()] = p
 		}
 	}
 
@@ -447,11 +471,13 @@ func (s *AwgService) reconcilePeers(cl *wgctrl.Client, iface string, priv *wgtyp
 	for _, pc := range desired {
 		pk := pc.PublicKey.String()
 		desiredKeys[pk] = true
-		if cur, ok := curAllowed[pk]; !ok || cur != allowedIPsKey(pc.AllowedIPs) {
+		if cur, ok := currentPeers[pk]; !ok ||
+			allowedIPsKey(cur.AllowedIPs) != allowedIPsKey(pc.AllowedIPs) ||
+			(pc.PresharedKey != nil && cur.PresharedKey != *pc.PresharedKey) {
 			ops = append(ops, pc)
 		}
 	}
-	for pk := range curAllowed {
+	for pk := range currentPeers {
 		if !desiredKeys[pk] {
 			if key, err := wgtypes.ParseKey(pk); err == nil {
 				ops = append(ops, wgtypes.PeerConfig{PublicKey: key, Remove: true})
@@ -644,14 +670,14 @@ func (s *AwgService) RenderClientConfigs(inbound *model.Inbound, email, endpoint
 		if port <= 0 {
 			port = inbound.Port
 		}
-		targets = append(targets, endpointTarget{host: dest, port: port, remark: strings.TrimSpace(ep.Remark)})
+		targets = append(targets, endpointTarget{host: wireGuardEndpointHost(dest), port: port, remark: strings.TrimSpace(ep.Remark)})
 	}
 	if len(targets) == 0 {
 		host := endpointHost
-		if l := strings.TrimSpace(inbound.Listen); l != "" && l != "0.0.0.0" {
+		if l := strings.TrimSpace(inbound.Listen); l != "" && l != "0.0.0.0" && l != "::" && l != "::0" {
 			host = l
 		}
-		targets = append(targets, endpointTarget{host: host, port: inbound.Port})
+		targets = append(targets, endpointTarget{host: wireGuardEndpointHost(host), port: inbound.Port})
 	}
 
 	var out []AwgClientConfig
@@ -669,7 +695,7 @@ func (s *AwgService) RenderClientConfigs(inbound *model.Inbound, email, endpoint
 		// lets both stay connected at once. Handing the same config to two devices cannot
 		// work: they would share a keypair, and the server keeps one endpoint per peer.
 		for d, dev := range devices {
-			if d >= len(ips) || strings.TrimSpace(dev.PrivKey) == "" {
+			if d >= wireGuardClientDeviceCount(len(ips), client.UserLimit) || strings.TrimSpace(dev.PrivKey) == "" {
 				continue
 			}
 			cidr := ips[d] + "/32"
@@ -695,7 +721,7 @@ func (s *AwgService) RenderClientConfigs(inbound *model.Inbound, email, endpoint
 				if settings.PskEnable && strings.TrimSpace(dev.Psk) != "" {
 					b.WriteString("PresharedKey = " + dev.Psk + "\n")
 				}
-				b.WriteString(fmt.Sprintf("Endpoint = %s:%d\n", t.host, t.port))
+				b.WriteString("Endpoint = " + net.JoinHostPort(t.host, strconv.Itoa(t.port)) + "\n")
 				b.WriteString("AllowedIPs = 0.0.0.0/0\n")
 				b.WriteString("PersistentKeepalive = 25\n")
 				// Label each config with its device slot so it is obvious that device 1 and
@@ -757,14 +783,14 @@ func (s *AwgService) RenderClientParams(inbound *model.Inbound, email, endpointH
 		if port <= 0 {
 			port = inbound.Port
 		}
-		targets = append(targets, endpointTarget{host: dest, port: port, remark: strings.TrimSpace(ep.Remark)})
+		targets = append(targets, endpointTarget{host: wireGuardEndpointHost(dest), port: port, remark: strings.TrimSpace(ep.Remark)})
 	}
 	if len(targets) == 0 {
 		host := endpointHost
-		if l := strings.TrimSpace(inbound.Listen); l != "" && l != "0.0.0.0" {
+		if l := strings.TrimSpace(inbound.Listen); l != "" && l != "0.0.0.0" && l != "::" && l != "::0" {
 			host = l
 		}
-		targets = append(targets, endpointTarget{host: host, port: inbound.Port})
+		targets = append(targets, endpointTarget{host: wireGuardEndpointHost(host), port: inbound.Port})
 	}
 	dns := strings.Split(settings.dnsList(), ", ")
 	mtu := settings.mtu()
@@ -780,7 +806,7 @@ func (s *AwgService) RenderClientParams(inbound *model.Inbound, email, endpointH
 			break
 		}
 		for d, dev := range devices {
-			if d >= len(ips) || strings.TrimSpace(dev.PrivKey) == "" {
+			if d >= wireGuardClientDeviceCount(len(ips), client.UserLimit) || strings.TrimSpace(dev.PrivKey) == "" {
 				continue
 			}
 			cidr := ips[d] + "/32"
@@ -865,8 +891,9 @@ func (s *AwgService) ReconcileKeys(inbound *model.Inbound) (bool, error) {
 	// One keypair PER DEVICE SLOT, sized to the inbound's User Limit. K devices need K
 	// keypairs: two devices sharing one would fight over the single endpoint the server
 	// keeps per peer, and would be handed the same tunnel IP.
-	k := wgcEffectiveK(userLimitPtrFromRaw(raw))
+	inboundLimit := wgcEffectiveK(userLimitPtrFromRaw(raw))
 	for _, c := range clients {
+		k := wireGuardClientDeviceCount(inboundLimit, userLimitPtrFromRaw(c))
 		var devices []map[string]json.RawMessage
 		if db, ok := c["devices"]; ok {
 			_ = json.Unmarshal(db, &devices)
@@ -945,6 +972,9 @@ func (s *AwgService) ReconcileKeys(inbound *model.Inbound) (bool, error) {
 }
 
 func (s *AwgService) ReconcileAllKeys() bool {
+	awgReconcileMu.Lock()
+	defer awgReconcileMu.Unlock()
+
 	db := database.GetDB()
 	if db == nil {
 		return false
@@ -955,15 +985,19 @@ func (s *AwgService) ReconcileAllKeys() bool {
 	}
 	any := false
 	for _, ib := range inbounds {
+		previousSettings := ib.Settings
 		changed, err := s.ReconcileKeys(ib)
 		if err != nil {
 			logger.Warningf("AmneziaWG: key reconcile failed for inbound %d: %v", ib.Id, err)
 			continue
 		}
 		if changed {
-			if err := db.Model(&model.Inbound{}).Where("id = ?", ib.Id).Update("settings", ib.Settings).Error; err != nil {
+			// A save may have committed since this sweep read its snapshot.
+			result := db.Model(&model.Inbound{}).Where("id = ? AND settings = ?", ib.Id, previousSettings).
+				Update("settings", ib.Settings)
+			if err := result.Error; err != nil {
 				logger.Warningf("AmneziaWG: persist keys failed for inbound %d: %v", ib.Id, err)
-			} else {
+			} else if result.RowsAffected > 0 {
 				any = true
 			}
 		}

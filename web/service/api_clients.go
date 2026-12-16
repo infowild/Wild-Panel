@@ -37,6 +37,7 @@ type ClientFlatView struct {
 	ExpiryTime int64  `json:"expiryTime"`
 	TgId       int64  `json:"tgId"`
 	LimitIp    int    `json:"limitIp"`
+	UserLimit  *int   `json:"userLimit,omitempty"`
 	SubId      string `json:"subId"`
 	Comment    string `json:"comment"`
 	Group      string `json:"group"`
@@ -87,6 +88,7 @@ func (s *ApiClientService) GetFlat(email string) (*ClientFlatView, error) {
 		ExpiryTime: expiry,
 		TgId:       client.TgID,
 		LimitIp:    client.LimitIP,
+		UserLimit:  client.UserLimit,
 		SubId:      client.SubID,
 		Comment:    client.Comment,
 		Group:      client.Group,
@@ -100,7 +102,7 @@ func (s *ApiClientService) GetTraffic(email string) (*xray.ClientTraffic, error)
 }
 
 // Search lists clients whose email contains the search string (case-insensitive).
-func (s *ApiClientService) Search(search string, page, size int) (*ClientSearchResult, error) {
+func (s *ApiClientService) Search(caller *model.User, search string, page, size int) (*ClientSearchResult, error) {
 	if page < 1 {
 		page = 1
 	}
@@ -112,7 +114,7 @@ func (s *ApiClientService) Search(search string, page, size int) (*ClientSearchR
 	}
 	search = strings.ToLower(strings.TrimSpace(search))
 
-	inbounds, err := s.Inbound.GetAllInbounds()
+	inbounds, err := s.Inbound.GetInboundsFor(caller)
 	if err != nil {
 		return nil, err
 	}
@@ -140,10 +142,10 @@ func (s *ApiClientService) Search(search string, page, size int) (*ClientSearchR
 		}
 	}
 	total := len(items)
-	start := (page - 1) * size
-	if start > total {
-		start = total
+	if page-1 > total/size {
+		return &ClientSearchResult{Items: []ClientSearchItem{}, Total: total}, nil
 	}
+	start := (page - 1) * size
 	end := start + size
 	if end > total {
 		end = total
@@ -226,6 +228,12 @@ func (s *ApiClientService) Update(email string, patch map[string]any) (model.Pro
 	}
 	if v, ok := patch["limitIp"]; ok {
 		updated.LimitIP = int(toInt64(v))
+	}
+	if v, ok := patch["userLimit"]; ok && (ib.Protocol == model.WGC || ib.Protocol == model.AWG) {
+		encoded, err := json.Marshal(v)
+		if err != nil || json.Unmarshal(encoded, &updated.UserLimit) != nil {
+			return ib.Protocol, false, common.NewError("userLimit must be an integer or null")
+		}
 	}
 	if v, ok := patch["subId"]; ok {
 		if s, ok := v.(string); ok {

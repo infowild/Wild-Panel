@@ -5415,6 +5415,7 @@ Inbound.WgcSettings.WgUser = class extends XrayCommonClass {
     created_at = undefined,
     updated_at = undefined,
     group = "",
+    userLimit = undefined,
   ) {
     super();
     this.email = email;
@@ -5436,6 +5437,7 @@ Inbound.WgcSettings.WgUser = class extends XrayCommonClass {
     this.comment = comment;
     this.totalGB = totalGB;
     this.limitIp = limitIp;
+    this.userLimit = userLimit;
     this.reset = reset;
     // MUST round-trip: the backend allocates clients[].slot (the account's index into
     // the inbound's address pool) and every save posts the whole client back, so a model
@@ -5479,6 +5481,7 @@ Inbound.WgcSettings.WgUser = class extends XrayCommonClass {
           j.created_at,
           j.updated_at,
           j.group ?? "",
+          j.userLimit ?? undefined,
         ),
     );
   }
@@ -5502,6 +5505,7 @@ Inbound.WgcSettings.WgUser = class extends XrayCommonClass {
       comment: this.comment,
       totalGB: this.totalGB,
       limitIp: this.limitIp,
+      userLimit: this.userLimit,
       reset: this.reset,
       slot: this.slot,
       created_at: this.created_at,
@@ -5685,6 +5689,7 @@ Inbound.AwgSettings.AwgUser = class extends XrayCommonClass {
     created_at = undefined,
     updated_at = undefined,
     group = "",
+    userLimit = undefined,
   ) {
     super();
     this.email = email;
@@ -5706,6 +5711,7 @@ Inbound.AwgSettings.AwgUser = class extends XrayCommonClass {
     this.comment = comment;
     this.totalGB = totalGB;
     this.limitIp = limitIp;
+    this.userLimit = userLimit;
     this.reset = reset;
     // MUST round-trip: the backend allocates clients[].slot (the account's index into
     // the inbound's address pool) and every save posts the whole client back, so a model
@@ -5749,6 +5755,7 @@ Inbound.AwgSettings.AwgUser = class extends XrayCommonClass {
           j.created_at,
           j.updated_at,
           j.group ?? "",
+          j.userLimit ?? undefined,
         ),
     );
   }
@@ -5772,6 +5779,7 @@ Inbound.AwgSettings.AwgUser = class extends XrayCommonClass {
       comment: this.comment,
       totalGB: this.totalGB,
       limitIp: this.limitIp,
+      userLimit: this.userLimit,
       reset: this.reset,
       slot: this.slot,
       created_at: this.created_at,

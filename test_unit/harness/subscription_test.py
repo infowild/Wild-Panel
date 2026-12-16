@@ -9,10 +9,11 @@ server. Asserts, per feature × per protocol:
   * raw link — the right per-protocol representation is present: native `vmess://`,
     MTProto `tg://`, SSH `ssh://`, wg-c/awg `wireguard://`, the Xray-native three
     `anytls://` / `tuic://` / `naive+…://`, and the credential VPNs
-    (openvpn/l2tp/pptp/openconnect/sstp/ikev2) a `trojan://` connection card whose name
+    (l2tp/pptp/openconnect/sstp/ikev2) a `trojan://` connection card whose name
     carries "<Label> user=… pass=…". Where a link is useless without a specific
     parameter, that parameter is asserted too (LINK_MUST_CARRY: tuic's `alpn=h3`);
-  * importable — EVERY protocol leaves at least one entry a subscription client can
+  * downloads — OpenVPN and GRE provide config files through the subscriber page;
+  * importable — every protocol with a raw representation leaves at least one entry a subscription client can
     parse, so the group is never imported empty and the quota header has something to
     attach to (mtproto/ssh carry their native link plus that card);
   * clash — wg-c/awg appear in the Clash sub as `type: wireguard` (their full .conf,
@@ -24,11 +25,13 @@ Runs after backup-restore (it enables the sub + restarts the panel), before warp
 """
 from __future__ import annotations
 
-import json
+import re
 import socket
 import time
 import uuid
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
+
+import requests
 
 from .model import SubTest, Status, PHASE_SUBSCRIPTION
 
@@ -37,7 +40,6 @@ GB = 1024 ** 3
 # protocol -> substring that MUST appear in the RAW sub, matched against the
 # percent-DECODED body (the connection-card names arrive as %20-escaped fragments).
 RAW_MARKER = {
-    "openvpn": "OpenVPN user=",
     "l2tp": "L2TP/IPsec user=",
     "pptp": "PPTP user=",
     "openconnect": "OpenConnect user=",
@@ -72,6 +74,38 @@ IMPORTABLE_SCHEMES = ("vmess://", "vless://", "trojan://", "ss://", "wireguard:/
                       # importable entry.
                       "anytls://", "tuic://", "naive+https://", "naive+quic://")
 CLASH_WG = {"wg-c", "awg"}
+CONFIG_DOWNLOADS = {
+    "openvpn": (".ovpn", {"udp": ("remote ", "<ca>"), "tcp": ("remote ", "<ca>")}),
+    "gre": (".txt", {"linux": ("ip link add ",), "mikrotik": ("/interface gre add",)}),
+}
+
+
+def _verify_downloads(server_ip, port, sub_path, sid, proto):
+    base = f"http://{server_ip}:{port}"
+    sub_url = f"{base}{sub_path.rstrip('/')}/{sid}"
+    page = requests.get(sub_url, params={"html": "1"}, timeout=12)
+    if page.status_code != 200:
+        return False, f"subscriber page HTTP {page.status_code}"
+    extension, variants = CONFIG_DOWNLOADS[proto]
+    passed = set()
+    download_prefix = urlsplit(sub_url).path + "/configs/"
+    links = set(re.findall(r'href="([^"]+/configs/[^"]+)"', page.text))
+    for link in sorted(links):
+        path = urlsplit(link).path
+        if not path.startswith(download_prefix):
+            continue
+        variant = path.rsplit("-", 1)[-1]
+        if variant not in variants:
+            continue
+        file = requests.get(base + path, timeout=12)
+        disposition = file.headers.get("Content-Disposition", "")
+        if file.status_code != 200 or extension not in disposition:
+            return False, f"{variant} download HTTP {file.status_code} or invalid file name"
+        if not all(token in file.text for token in variants[variant]):
+            return False, f"{variant} download has invalid content"
+        passed.add(variant)
+    return passed == variants.keys(), f"validated downloads={sorted(passed)}"
+
 
 
 def _userinfo(headers) -> dict:
@@ -182,6 +216,9 @@ def run(panel, sc, cfg: dict, result, log=None) -> None:
             ui = _userinfo(rh)
             # The remaining-days/traffic stats must be present for EVERY protocol.
             stat_ok = ui.get("total") == total and ui.get("expire") == expiry_ms // 1000
+            if proto in CONFIG_DOWNLOADS:
+                downloads_ok, detail = _verify_downloads(server_ip, port, state["sub"], sid, proto)
+                return stat_ok and downloads_ok, f"stats={stat_ok} {detail}"
             decoded = unquote(rt)
             rep_ok = marker in decoded
             # ... and every protocol must leave something a client can import, or the

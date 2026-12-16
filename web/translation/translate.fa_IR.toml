@@ -245,6 +245,8 @@
 "customGeoErrUpdateAllIncomplete" = "به‌روزرسانی یک یا چند منبع geo سفارشی ناموفق بود"
 
 [pages.inbounds]
+accountDeviceLimit = "سقف دستگاه حساب"
+accountDeviceLimitHelp = "مقدار خالی یا صفر یعنی سقف ورودی. با کاهش سقف، کلید دستگاه‌های اضافه لغو می‌شود."
 "totalUsers" = "کل کاربران"
 "clientGroup" = "گروه"
 "clientGroupPlaceholder" = "برچسب اختیاری (VIP، مشتری و …)"

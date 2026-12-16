@@ -229,3 +229,61 @@ func TestWgcLegacyKeyAdoptedAsDeviceZero(t *testing.T) {
 		t.Errorf("device 0 key = %q, want the pre-existing account key (deployed configs would break)", devs[0].PrivKey)
 	}
 }
+
+func TestWireGuardAccountLimitPreservesOtherAccounts(t *testing.T) {
+	type deviceService interface {
+		ReconcileKeys(*model.Inbound) (bool, error)
+	}
+	for protocol, svc := range map[model.Protocol]deviceService{
+		model.WGC: &WgcService{},
+		model.AWG: &AwgService{},
+	} {
+		t.Run(string(protocol), func(t *testing.T) {
+			inbound := &model.Inbound{
+				Protocol: protocol, Port: 51820, Enable: true,
+				Settings: `{"ipRanges":["10.7.23.2-10.7.23.254"],"userLimit":3,
+					"clients":[{"email":"limited@t","enable":true},{"email":"inherit@t","enable":true}]}`,
+			}
+			keys := func() [][]string {
+				t.Helper()
+				var settings struct {
+					Clients []struct {
+						Devices []struct {
+							PubKey string
+						}
+					}
+				}
+				if err := json.Unmarshal([]byte(inbound.Settings), &settings); err != nil {
+					t.Fatal(err)
+				}
+				var accounts [][]string
+				for _, client := range settings.Clients {
+					var account []string
+					for _, device := range client.Devices {
+						account = append(account, device.PubKey)
+					}
+					accounts = append(accounts, account)
+				}
+				return accounts
+			}
+			if _, err := svc.ReconcileKeys(inbound); err != nil {
+				t.Fatal(err)
+			}
+			initial := keys()
+			if len(initial) != 2 || len(initial[0]) != 3 || len(initial[1]) != 3 {
+				t.Fatal("accounts did not inherit the inbound limit")
+			}
+			inbound.Settings = strings.Replace(inbound.Settings, `"email":"limited@t"`, `"email":"limited@t","userLimit":1`, 1)
+			if _, err := svc.ReconcileKeys(inbound); err != nil {
+				t.Fatal(err)
+			}
+			limited := keys()
+			if len(limited[0]) != 1 || limited[0][0] != initial[0][0] {
+				t.Fatal("lowering the limit must keep the first device key")
+			}
+			if strings.Join(limited[1], ",") != strings.Join(initial[1], ",") {
+				t.Fatal("changing one account's limit changed another account's keys")
+			}
+		})
+	}
+}

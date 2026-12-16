@@ -654,11 +654,12 @@ func (s *ResellerService) PrepareClientReset(user *model.User, email string) (Ch
 
 // Balance is a reseller's own standing, for the chip on their inbounds page.
 type Balance struct {
-	IsReseller     bool  `json:"isReseller"`
-	Unlimited      bool  `json:"unlimited"`
-	AllowanceBytes int64 `json:"allowanceBytes"`
-	SpentBytes     int64 `json:"spentBytes"`
-	AvailableBytes int64 `json:"availableBytes"`
+	IsReseller         bool  `json:"isReseller"`
+	Unlimited          bool  `json:"unlimited"`
+	AllowanceBytes     int64 `json:"allowanceBytes"`
+	SpentBytes         int64 `json:"spentBytes"`
+	AvailableBytes     int64 `json:"availableBytes"`
+	LifetimeUsageBytes int64 `json:"lifetimeUsageBytes"`
 }
 
 // BalanceFor reports what this caller has left. Not a reseller reports
@@ -673,11 +674,12 @@ func (s *ResellerService) BalanceFor(user *model.User) Balance {
 		return Balance{IsReseller: true}
 	}
 	return Balance{
-		IsReseller:     true,
-		Unlimited:      p.Unlimited,
-		AllowanceBytes: p.AllowanceBytes,
-		SpentBytes:     p.SpentBytes,
-		AvailableBytes: AvailableBytes(*p),
+		IsReseller:         true,
+		Unlimited:          p.Unlimited,
+		AllowanceBytes:     p.AllowanceBytes,
+		SpentBytes:         p.SpentBytes,
+		AvailableBytes:     AvailableBytes(*p),
+		LifetimeUsageBytes: p.LifetimeUsageBytes,
 	}
 }
 
@@ -1311,7 +1313,10 @@ func addResellerUsage(tx *gorm.DB, usageByEmail map[string]int64) error {
 	}
 	for userID, delta := range byReseller {
 		if err := tx.Model(&model.ResellerProfile{}).Where("user_id = ?", userID).
-			UpdateColumn("usage_bytes", gorm.Expr("COALESCE(usage_bytes, 0) + ?", delta)).Error; err != nil {
+			UpdateColumns(map[string]any{
+				"usage_bytes":          gorm.Expr("COALESCE(usage_bytes, 0) + ?", delta),
+				"lifetime_usage_bytes": gorm.Expr("COALESCE(lifetime_usage_bytes, usage_bytes, 0) + ?", delta),
+			}).Error; err != nil {
 			return err
 		}
 	}

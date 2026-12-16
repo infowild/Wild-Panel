@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -112,13 +113,14 @@ func (o *wgcSettings) mtu() int {
 // Email (no username/password — the public key is the credential). A dedicated struct
 // (like ikev2Client) so the UI's extra string fields don't break json.Unmarshal.
 type wgcClient struct {
-	Email   string      `json:"email"`
-	Enable  bool        `json:"enable"`
-	PrivKey string      `json:"privKey"`
-	PubKey  string      `json:"pubKey"`
-	Psk     string      `json:"psk"`
-	Devices []wgcDevice `json:"devices"`
-	Slot    *int        `json:"slot"` // address-pool slot; nil = fall back to list index
+	Email     string      `json:"email"`
+	Enable    bool        `json:"enable"`
+	PrivKey   string      `json:"privKey"`
+	PubKey    string      `json:"pubKey"`
+	Psk       string      `json:"psk"`
+	Devices   []wgcDevice `json:"devices"`
+	UserLimit *int        `json:"userLimit"`
+	Slot      *int        `json:"slot"` // address-pool slot; nil = fall back to list index
 }
 
 // wgcDevice is ONE device slot of an account: its own keypair (and optional preshared key)
@@ -319,6 +321,8 @@ func (s *WgcService) InitWgc() {
 	}
 }
 
+var wgcReconcileMu sync.Mutex
+
 // GenerateAllConfigs reconciles every kernel interface to DB state: each enabled inbound
 // gets a wgc<id> interface configured with the server key, listen port, and the peer
 // set of exactly its enabled, non-disabled accounts' devices (ReplacePeers, authoritative);
@@ -327,6 +331,9 @@ func (s *WgcService) InitWgc() {
 // no eventual-eviction window. Safe to call repeatedly: re-applying an unchanged peer set
 // does not disturb live handshakes.
 func (s *WgcService) GenerateAllConfigs() error {
+	wgcReconcileMu.Lock()
+	defer wgcReconcileMu.Unlock()
+
 	inbounds, err := s.GetWgcInbounds()
 	if err != nil {
 		return err
@@ -404,7 +411,7 @@ func (s *WgcService) buildPeers(inbound *model.Inbound, settings *wgcSettings, d
 		// One peer PER DEVICE, each cryptokey-routed to its own /32 so a device cannot
 		// source another's address and every device is separable on the data plane.
 		for d, dev := range client.deviceList() {
-			if d >= len(ips) {
+			if d >= wireGuardClientDeviceCount(len(ips), client.UserLimit) {
 				break // more stored keypairs than the current User Limit allows
 			}
 			if strings.TrimSpace(dev.PubKey) == "" {
@@ -423,11 +430,15 @@ func (s *WgcService) buildPeers(inbound *model.Inbound, settings *wgcSettings, d
 				ReplaceAllowedIPs: true,
 				AllowedIPs:        []net.IPNet{*ipNet},
 			}
+			var psk wgtypes.Key
 			if settings.PskEnable && strings.TrimSpace(dev.Psk) != "" {
-				if psk, err := wgtypes.ParseKey(dev.Psk); err == nil {
-					pc.PresharedKey = &psk
+				parsed, err := wgtypes.ParseKey(dev.Psk)
+				if err != nil {
+					continue
 				}
+				psk = parsed
 			}
+			pc.PresharedKey = &psk
 			peers = append(peers, pc)
 		}
 	}
@@ -436,7 +447,7 @@ func (s *WgcService) buildPeers(inbound *model.Inbound, settings *wgcSettings, d
 
 // reconcilePeers applies the desired peer set to iface INCREMENTALLY: it adds newly
 // desired peers, removes peers no longer desired, and re-applies a peer only when its
-// AllowedIPs changed. Existing, unchanged peers are deliberately left untouched so their
+// AllowedIPs or preshared key changed. Existing, unchanged peers are deliberately left untouched so their
 // live endpoint + crypto session SURVIVE — a full ReplacePeers would remove and re-add
 // every peer on each call, wiping every connected client's endpoint until its next
 // handshake (stalling return traffic for up to a rekey interval). PrivateKey/ListenPort
@@ -444,10 +455,10 @@ func (s *WgcService) buildPeers(inbound *model.Inbound, settings *wgcSettings, d
 // can reset sessions). A steady state issues NO ConfigureDevice call at all.
 func (s *WgcService) reconcilePeers(cl *wgctrl.Client, iface string, priv *wgtypes.Key, port int, desired []wgtypes.PeerConfig) error {
 	dev, derr := cl.Device(iface)
-	curAllowed := make(map[string]string)
+	currentPeers := make(map[string]wgtypes.Peer)
 	if derr == nil && dev != nil {
 		for _, p := range dev.Peers {
-			curAllowed[p.PublicKey.String()] = allowedIPsKey(p.AllowedIPs)
+			currentPeers[p.PublicKey.String()] = p
 		}
 	}
 
@@ -458,11 +469,13 @@ func (s *WgcService) reconcilePeers(cl *wgctrl.Client, iface string, priv *wgtyp
 		desiredKeys[pk] = true
 		// New peer, or an existing one whose tunnel IP moved -> add/update. Endpoint is
 		// left nil (unchanged), so an update never disturbs a live session.
-		if cur, ok := curAllowed[pk]; !ok || cur != allowedIPsKey(pc.AllowedIPs) {
+		if cur, ok := currentPeers[pk]; !ok ||
+			allowedIPsKey(cur.AllowedIPs) != allowedIPsKey(pc.AllowedIPs) ||
+			(pc.PresharedKey != nil && cur.PresharedKey != *pc.PresharedKey) {
 			ops = append(ops, pc)
 		}
 	}
-	for pk := range curAllowed {
+	for pk := range currentPeers {
 		if !desiredKeys[pk] {
 			if key, err := wgtypes.ParseKey(pk); err == nil {
 				ops = append(ops, wgtypes.PeerConfig{PublicKey: key, Remove: true})
@@ -522,7 +535,9 @@ func (s *WgcService) ensureLink(iface string, mtu int, blockNet net.IP, prefix i
 		if v4 != nil {
 			gw := net.IPv4(v4[0], v4[1], v4[2], v4[3]+1)
 			addr := &netlink.Addr{IPNet: &net.IPNet{IP: gw, Mask: net.CIDRMask(prefix, 32)}}
-			_ = netlink.AddrReplace(link, addr)
+			if err := netlink.AddrReplace(link, addr); err != nil {
+				return err
+			}
 			dropForeignV4Addrs(link, addr)
 		}
 	}
@@ -598,6 +613,22 @@ func (s *WgcService) StopServices() error {
 	return nil
 }
 
+func wireGuardKernelListenPort(inbound *model.Inbound) int {
+	if inbound.Protocol == model.AWG {
+		return awgKernelListenPort(inbound.Id)
+	}
+	client, err := wgctrl.New()
+	if err != nil {
+		return 0
+	}
+	defer client.Close()
+	device, err := client.Device(wgIfaceName(inbound.Id))
+	if err != nil {
+		return 0
+	}
+	return device.ListenPort
+}
+
 // WireguardAvailable reports whether the in-kernel wireguard module is usable.
 func (s *WgcService) WireguardAvailable() bool {
 	return moduleAvailable(wgKernelModule)
@@ -658,6 +689,15 @@ func (o *wgcSettings) dnsList() string {
 	return strings.Join(parts, ", ")
 }
 
+// wireGuardEndpointHost normalizes a stored bracketed IPv6 literal for host/port assembly.
+func wireGuardEndpointHost(host string) string {
+	host = strings.TrimSpace(host)
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		return host[1 : len(host)-1]
+	}
+	return host
+}
+
 // RenderClientConfigs returns the WireGuard .conf(s) for the account with the given email:
 // ONE keypair whose Address is the account's whole block CIDR (e.g. 10.7.8.8/29), which a
 // router/gateway hands out to its LAN. endpointHost is the address clients dial (the
@@ -689,16 +729,16 @@ func (s *WgcService) RenderClientConfigs(inbound *model.Inbound, email, endpoint
 		if port <= 0 {
 			port = inbound.Port
 		}
-		targets = append(targets, endpointTarget{host: dest, port: port, remark: strings.TrimSpace(ep.Remark)})
+		targets = append(targets, endpointTarget{host: wireGuardEndpointHost(dest), port: port, remark: strings.TrimSpace(ep.Remark)})
 	}
 	if len(targets) == 0 {
 		// Parity with OpenVPN: an explicit non-wildcard Listen address wins over the
 		// panel host, so an operator who pins the inbound to a public IP gets it.
 		host := endpointHost
-		if l := strings.TrimSpace(inbound.Listen); l != "" && l != "0.0.0.0" {
+		if l := strings.TrimSpace(inbound.Listen); l != "" && l != "0.0.0.0" && l != "::" && l != "::0" {
 			host = l
 		}
-		targets = append(targets, endpointTarget{host: host, port: inbound.Port})
+		targets = append(targets, endpointTarget{host: wireGuardEndpointHost(host), port: inbound.Port})
 	}
 
 	var out []WgcClientConfig
@@ -715,7 +755,7 @@ func (s *WgcService) RenderClientConfigs(inbound *model.Inbound, email, endpoint
 		// config: they would share a keypair (only one could stay connected) and self-assign
 		// the same Address, since WireGuard has no server-side address assignment.
 		for d, dev := range devices {
-			if d >= len(ips) || strings.TrimSpace(dev.PrivKey) == "" {
+			if d >= wireGuardClientDeviceCount(len(ips), client.UserLimit) || strings.TrimSpace(dev.PrivKey) == "" {
 				continue
 			}
 			cidr := ips[d] + "/32"
@@ -731,7 +771,7 @@ func (s *WgcService) RenderClientConfigs(inbound *model.Inbound, email, endpoint
 				if settings.PskEnable && strings.TrimSpace(dev.Psk) != "" {
 					b.WriteString("PresharedKey = " + dev.Psk + "\n")
 				}
-				b.WriteString(fmt.Sprintf("Endpoint = %s:%d\n", t.host, t.port))
+				b.WriteString("Endpoint = " + net.JoinHostPort(t.host, strconv.Itoa(t.port)) + "\n")
 				b.WriteString("AllowedIPs = 0.0.0.0/0\n")
 				b.WriteString("PersistentKeepalive = 25\n")
 				remark := ""
@@ -763,13 +803,13 @@ func (s *WgcService) RenderClientConfigs(inbound *model.Inbound, email, endpoint
 // rather than the text (e.g. the Clash subscription's `type: wireguard` proxy). Keep it
 // in lock-step with RenderClientConfigs: they share the target/device loop.
 type WgcClientParams struct {
-	Name         string   // per-device/endpoint label, fed to the subscription remark
-	PrivateKey   string   // client device private key
-	Address      string   // client address CIDR, e.g. 10.7.8.8/32
-	PublicKey    string   // server public key
-	PreSharedKey string   // empty when PSK is off
-	Host         string   // endpoint host the client dials
-	Port         int      // endpoint port
+	Name         string // per-device/endpoint label, fed to the subscription remark
+	PrivateKey   string // client device private key
+	Address      string // client address CIDR, e.g. 10.7.8.8/32
+	PublicKey    string // server public key
+	PreSharedKey string // empty when PSK is off
+	Host         string // endpoint host the client dials
+	Port         int    // endpoint port
 	MTU          int
 	DNS          []string
 	AllowedIPs   []string
@@ -797,14 +837,14 @@ func (s *WgcService) RenderClientParams(inbound *model.Inbound, email, endpointH
 		if port <= 0 {
 			port = inbound.Port
 		}
-		targets = append(targets, endpointTarget{host: dest, port: port, remark: strings.TrimSpace(ep.Remark)})
+		targets = append(targets, endpointTarget{host: wireGuardEndpointHost(dest), port: port, remark: strings.TrimSpace(ep.Remark)})
 	}
 	if len(targets) == 0 {
 		host := endpointHost
-		if l := strings.TrimSpace(inbound.Listen); l != "" && l != "0.0.0.0" {
+		if l := strings.TrimSpace(inbound.Listen); l != "" && l != "0.0.0.0" && l != "::" && l != "::0" {
 			host = l
 		}
-		targets = append(targets, endpointTarget{host: host, port: inbound.Port})
+		targets = append(targets, endpointTarget{host: wireGuardEndpointHost(host), port: inbound.Port})
 	}
 	dns := strings.Split(settings.dnsList(), ", ")
 	mtu := settings.mtu()
@@ -820,7 +860,7 @@ func (s *WgcService) RenderClientParams(inbound *model.Inbound, email, endpointH
 			break
 		}
 		for d, dev := range devices {
-			if d >= len(ips) || strings.TrimSpace(dev.PrivKey) == "" {
+			if d >= wireGuardClientDeviceCount(len(ips), client.UserLimit) || strings.TrimSpace(dev.PrivKey) == "" {
 				continue
 			}
 			cidr := ips[d] + "/32"
@@ -898,8 +938,9 @@ func (s *WgcService) ReconcileKeys(inbound *model.Inbound) (bool, error) {
 	}
 	// One keypair PER DEVICE SLOT, sized to the User Limit. Device 0 adopts the account's
 	// pre-existing key so accounts created before per-device keys keep their working config.
-	k := wgcEffectiveK(userLimitPtrFromRaw(raw))
+	inboundLimit := wgcEffectiveK(userLimitPtrFromRaw(raw))
 	for _, c := range clients {
+		k := wireGuardClientDeviceCount(inboundLimit, userLimitPtrFromRaw(c))
 		var devices []map[string]json.RawMessage
 		if db, ok := c["devices"]; ok {
 			_ = json.Unmarshal(db, &devices)
@@ -977,6 +1018,9 @@ func (s *WgcService) ReconcileKeys(inbound *model.Inbound) (bool, error) {
 // ReconcileAllKeys reconciles + persists keys for every wgc inbound. Returns true if
 // any inbound's settings were changed (the caller then reloads the data plane).
 func (s *WgcService) ReconcileAllKeys() bool {
+	wgcReconcileMu.Lock()
+	defer wgcReconcileMu.Unlock()
+
 	db := database.GetDB()
 	if db == nil {
 		return false
@@ -987,15 +1031,19 @@ func (s *WgcService) ReconcileAllKeys() bool {
 	}
 	any := false
 	for _, ib := range inbounds {
+		previousSettings := ib.Settings
 		changed, err := s.ReconcileKeys(ib)
 		if err != nil {
 			logger.Warningf("WireGuard: key reconcile failed for inbound %d: %v", ib.Id, err)
 			continue
 		}
 		if changed {
-			if err := db.Model(&model.Inbound{}).Where("id = ?", ib.Id).Update("settings", ib.Settings).Error; err != nil {
+			// A save may have committed since this sweep read its snapshot.
+			result := db.Model(&model.Inbound{}).Where("id = ? AND settings = ?", ib.Id, previousSettings).
+				Update("settings", ib.Settings)
+			if err := result.Error; err != nil {
 				logger.Warningf("WireGuard: persist keys failed for inbound %d: %v", ib.Id, err)
-			} else {
+			} else if result.RowsAffected > 0 {
 				any = true
 			}
 		}

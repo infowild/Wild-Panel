@@ -243,6 +243,8 @@
 "customGeoErrUpdateAllIncomplete" = "Falha ao atualizar uma ou mais fontes geo personalizadas"
 
 [pages.inbounds]
+accountDeviceLimit = "Limite de dispositivos da conta"
+accountDeviceLimitHelp = "Em branco ou 0 herda o limite da entrada. Reduzir o limite revoga as chaves dos dispositivos excedentes."
 "totalUsers" = "Total de usuários"
 "exportTxt" = "Export TXT"
 "exportPdf" = "Export PDF"

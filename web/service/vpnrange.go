@@ -945,6 +945,47 @@ func wgcEffectiveK(p *int) int {
 	return k
 }
 
+// wireGuardClientDeviceCount caps a client's keys without changing its address block.
+func wireGuardClientDeviceCount(inboundLimit int, clientLimit *int) int {
+	if clientLimit == nil || *clientLimit <= 0 {
+		return inboundLimit
+	}
+	return min(inboundLimit, *clientLimit)
+}
+
+func validateWireGuardClientLimits(protocol model.Protocol, rawSettings string) error {
+	if protocol != model.WGC && protocol != model.AWG {
+		return nil
+	}
+	var settings struct {
+		Clients []struct {
+			Email     string `json:"email"`
+			UserLimit *int   `json:"userLimit"`
+		} `json:"clients"`
+	}
+	if err := json.Unmarshal([]byte(rawSettings), &settings); err != nil {
+		return fmt.Errorf("invalid account device limits: %w", err)
+	}
+	for _, client := range settings.Clients {
+		if limit := client.UserLimit; limit != nil && (*limit < 0 || *limit > maxUserLimit) {
+			return fmt.Errorf("account device limit for %q must be between 0 and %d", client.Email, maxUserLimit)
+		}
+	}
+	return nil
+}
+
+// Device keys belong to the stored account. Older clients and the flat API can
+// edit metadata without round-tripping the server-managed device list.
+func preserveWireGuardClientKeys(updated, previous map[string]any) {
+	for _, field := range []string{"devices", "privKey", "pubKey", "psk"} {
+		if value, ok := previous[field]; ok {
+			updated[field] = value
+		} else {
+			delete(updated, field)
+		}
+	}
+}
+
 // wgcDecodeUserLimit is wgcEffectiveK for the raw-JSON path (normalizeRanges), where an
 // absent field is legacy (=> 1) and an explicit 0 means the maximum 64-device block.
 func wgcDecodeUserLimit(raw map[string]json.RawMessage) int {

@@ -243,6 +243,8 @@
 "customGeoErrUpdateAllIncomplete" = "カスタム geo ソースの 1 件以上を更新できませんでした"
 
 [pages.inbounds]
+accountDeviceLimit = "アカウントのデバイス上限"
+accountDeviceLimitHelp = "空欄または 0 はインバウンドの上限を継承します。上限を下げると超過分のデバイスキーが失効します。"
 "totalUsers" = "ユーザー総数"
 "exportTxt" = "Export TXT"
 "exportPdf" = "Export PDF"

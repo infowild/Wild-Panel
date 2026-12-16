@@ -143,6 +143,8 @@ type ResellerProfile struct {
 	// meter never changes ClientTraffic, inbound totals, node baselines, allowance,
 	// or spent allocation; it is deliberately a separate accounting plane.
 	UsageBytes int64 `json:"usageBytes" gorm:"default:0"`
+	// LifetimeUsageBytes carries the measured total across traffic meter resets.
+	LifetimeUsageBytes int64 `json:"lifetimeUsageBytes"`
 	// Unlimited skips the balance CHECK but not the accrual: SpentBytes keeps
 	// climbing, so an admin who later sets a limit correctly accounts for what
 	// this reseller already sold. Stored explicitly rather than overloading

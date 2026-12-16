@@ -227,6 +227,7 @@ func templateReseller(c *gin.Context) map[string]any {
 	out["unlimited"] = p.Unlimited
 	out["allowanceBytes"] = p.AllowanceBytes
 	out["spentBytes"] = p.SpentBytes
+	out["lifetimeUsageBytes"] = p.LifetimeUsageBytes
 	out["availableBytes"] = available
 	out["daysPerGb"] = p.DaysPerGB
 	out["minCreateGb"] = p.MinCreateGB
