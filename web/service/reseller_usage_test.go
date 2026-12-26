@@ -1,6 +1,7 @@
 package service
 
 import (
+	"math"
 	"testing"
 
 	"github.com/mhsanaei/3x-ui/v2/database"
@@ -214,6 +215,9 @@ func TestResellerLifetimeUsageSurvivesMeterResetAndAccountDeletion(t *testing.T)
 	if got := svc.BalanceFor(reseller).LifetimeUsageBytes; got != 850 {
 		t.Fatalf("lifetime usage = %d, want 850", got)
 	}
+	if got := svc.BalanceFor(reseller).RemainingBytes; got != 4150 {
+		t.Fatalf("remaining after meter reset and account deletion = %d, want 4150", got)
+	}
 	if got := svc.BalanceFor(admin).LifetimeUsageBytes; got != 0 {
 		t.Fatalf("non-reseller balance exposed lifetime usage: %d", got)
 	}
@@ -223,5 +227,66 @@ func TestResellerLifetimeUsageSurvivesMeterResetAndAccountDeletion(t *testing.T)
 	}
 	if profile.UsageBytes != 25 || profile.AllowanceBytes != 5000 || profile.SpentBytes != 3000 {
 		t.Fatalf("unexpected resettable meter or balance: %+v", profile)
+	}
+}
+
+func TestResellerRemainingTracksPurchasesAndMeasuredUse(t *testing.T) {
+	admin, reseller, client := seedResellerUsage(t)
+	svc := &ResellerService{}
+	db := database.GetDB()
+	if err := db.Model(&model.ResellerProfile{}).Where("user_id = ?", reseller.Id).
+		Updates(map[string]any{
+			"allowance_bytes": 0, "spent_bytes": 40 * oneGB, "usage_bytes": 0, "lifetime_usage_bytes": 0,
+		}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Recharge(admin, reseller.Id, 100*oneGB); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		return (&InboundService{}).addClientTraffic(tx, []*xray.ClientTraffic{{
+			Email: client.Email, Up: 10 * oneGB, Down: 20 * oneGB,
+		}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	balance := svc.BalanceFor(reseller)
+	if balance.AllowanceBytes != 100*oneGB || balance.RemainingBytes != 70*oneGB ||
+		balance.LifetimeUsageBytes != 30*oneGB || balance.AvailableBytes != 60*oneGB {
+		t.Fatalf("unexpected reseller balance after 30 GB usage: %+v", balance)
+	}
+	if err := svc.Recharge(admin, reseller.Id, 20*oneGB); err != nil {
+		t.Fatal(err)
+	}
+	views, err := svc.GetResellers(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(views) != 1 || views[0].AllowanceBytes != 120*oneGB ||
+		views[0].RemainingBytes != 90*oneGB || views[0].LifetimeUsageBytes != 30*oneGB {
+		t.Fatalf("unexpected management balance after top-up: %+v", views)
+	}
+	if err := svc.Recharge(admin, reseller.Id, -100*oneGB); err != nil {
+		t.Fatal(err)
+	}
+	balance = svc.BalanceFor(reseller)
+	if balance.AllowanceBytes != 20*oneGB || balance.RemainingBytes != 0 {
+		t.Fatalf("unexpected balance when consumption exceeds allowance: %+v", balance)
+	}
+}
+
+func TestResellerRechargeRejectsAllowanceOverflow(t *testing.T) {
+	admin, reseller, _ := seedResellerUsage(t)
+	svc := &ResellerService{}
+	const nearLimit = math.MaxInt64 - oneGB
+	if err := database.GetDB().Model(&model.ResellerProfile{}).Where("user_id = ?", reseller.Id).
+		UpdateColumn("allowance_bytes", nearLimit).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Recharge(admin, reseller.Id, 2*oneGB); err == nil {
+		t.Fatal("overflowing recharge succeeded")
+	}
+	if balance := svc.BalanceFor(reseller); balance.AllowanceBytes != nearLimit {
+		t.Fatalf("overflowing recharge changed allowance to %d", balance.AllowanceBytes)
 	}
 }

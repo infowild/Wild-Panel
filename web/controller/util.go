@@ -217,10 +217,6 @@ func templateReseller(c *gin.Context) map[string]any {
 		out["username"] = strings.TrimSpace(user.Username)
 		return out
 	}
-	available := p.AllowanceBytes - p.SpentBytes
-	if available < 0 {
-		available = 0
-	}
 	out["isReseller"] = true
 	out["nickname"] = strings.TrimSpace(user.Nickname)
 	out["username"] = strings.TrimSpace(user.Username)
@@ -228,7 +224,8 @@ func templateReseller(c *gin.Context) map[string]any {
 	out["allowanceBytes"] = p.AllowanceBytes
 	out["spentBytes"] = p.SpentBytes
 	out["lifetimeUsageBytes"] = p.LifetimeUsageBytes
-	out["availableBytes"] = available
+	out["availableBytes"] = service.AvailableBytes(*p)
+	out["remainingBytes"] = service.RemainingBytes(*p)
 	out["daysPerGb"] = p.DaysPerGB
 	out["minCreateGb"] = p.MinCreateGB
 	out["minAddGb"] = p.MinAddGB

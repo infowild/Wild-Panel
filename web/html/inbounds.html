@@ -63,6 +63,14 @@
                 <span class="ib-ops-val num">[[ SizeFormatter.sizeFormat(RESELLER.isReseller ? resellerBalance.lifetimeUsageBytes : total.allTime) ]]</span>
                 <span class="ib-ops-lab">{{ i18n "pages.inbounds.allTimeTrafficUsage" }}</span>
               </div>
+              <template v-if="RESELLER.isReseller">
+                <span class="ib-ops-sep" aria-hidden="true"></span>
+                <div class="ib-ops-item">
+                  <span v-if="resellerBalance.unlimited" class="ib-ops-val">{{ i18n "pages.resellers.unlimited" }}</span>
+                  <span v-else class="ib-ops-val num">[[ SizeFormatter.sizeFormat(resellerBalance.remainingBytes) ]]</span>
+                  <span class="ib-ops-lab">{{ i18n "pages.resellers.remainingAfterUsage" }}</span>
+                </div>
+              </template>
               <div class="ib-ops-extra" v-if="total.expiring.length || total.depleted.length || total.deactive.length">
                 <a-popover title='{{ i18n "depletingSoon" }}' :overlay-class-name="themeSwitcher.currentTheme" v-if="total.expiring.length">
                   <template slot="content"><div v-for="clientEmail in total.expiring"><span>[[ clientEmail ]]</span></div></template>
@@ -90,7 +98,7 @@
                      only the role stays on the global, which cannot change
                      mid-session and so cannot make the chip disappear. -->
                 <a-tag v-if="RESELLER.isReseller" :color="resellerBalanceColor">
-                  {{ i18n "pages.resellers.available" }}: [[ resellerBalanceText ]]
+                  {{ i18n "pages.resellers.availableForSale" }}: [[ resellerBalanceText ]]
                 </a-tag>
                 <a-button v-if="!RESELLER.isReseller" type="primary" icon="plus"
                   class="ib-cta"
@@ -861,7 +869,7 @@
                           <span class="ib-ws-parent">[[ record.remark ]]</span>
                         </header>
                         <a-table class="ib-ws-table"
-                          :row-key="client => client.id"
+                          :row-key="client => client.email || client.id"
                           :columns="isMobile ? innerMobileColumns : innerColumns"
                           :data-source="getInboundClients(record)"
                           :pagination=pagination(getInboundClients(record))
@@ -1435,6 +1443,7 @@
         allowanceBytes: Number(RESELLER.allowanceBytes) || 0,
         spentBytes: Number(RESELLER.spentBytes) || 0,
         availableBytes: Number(RESELLER.availableBytes) || 0,
+        remainingBytes: Number(RESELLER.remainingBytes) || 0,
         lifetimeUsageBytes: Number(RESELLER.lifetimeUsageBytes) || 0,
       },
       bulkOps: {
@@ -1498,6 +1507,7 @@
             allowanceBytes: Number(bal.allowanceBytes) || 0,
             spentBytes: Number(bal.spentBytes) || 0,
             availableBytes: Number(bal.availableBytes) || 0,
+            remainingBytes: Number(bal.remainingBytes) || 0,
             lifetimeUsageBytes: Number(bal.lifetimeUsageBytes) || 0,
           };
         } catch (e) {
@@ -2343,9 +2353,9 @@
           okText: '{{ i18n "pages.client.submitEdit"}}',
           dbInbound: dbInbound,
           index: index,
-          confirm: async (client, dbInboundId, clientId) => {
+          confirm: async (client, dbInboundId, oldEmail, clientId) => {
             clientModal.loading();
-            await this.updateClient(client, dbInboundId, clientId);
+            await this.updateClient(client, dbInboundId, oldEmail, clientId);
             clientModal.close();
           },
           isEdit: true
@@ -2355,23 +2365,13 @@
         if (!clients || !Array.isArray(clients) || !client) {
           return -1;
         }
-        switch (protocol) {
-          case Protocols.TROJAN:
-          case Protocols.SHADOWSOCKS:
-          case Protocols.ANYTLS:
-          case Protocols.NAIVE:
-          case Protocols.L2TP:
-          case Protocols.PPTP:
-          case Protocols.OPENVPN:
-          case Protocols.OPENCONNECT:
-          case Protocols.SSTP:
-          case Protocols.IKEV2:
-            return clients.findIndex(item => item && item.password === client.password && item.email === client.email);
-          // TUIC deliberately stays on the default branch: it carries BOTH a uuid and
-          // a password, and the uuid is its identity (clientIdentityKey /
-          // getClientIdentity both key it on id).
-          default: return clients.findIndex(item => item && item.id === client.id && item.email === client.email);
+        const email = client.email?.trim();
+        if (email) {
+          return clients.findIndex(item => item?.email?.trim() === email);
         }
+        const clientId = this.getClientId(protocol, client);
+        if (!clientId) return -1;
+        return clients.findIndex(item => item && !item.email?.trim() && this.getClientId(protocol, item) === clientId);
       },
       async addClient(clients, dbInboundId, modal) {
         const data = {
@@ -2380,12 +2380,16 @@
         };
         await this.submit(`/panel/api/inbounds/addClient`, data, modal);
       },
-      async updateClient(client, dbInboundId, clientId) {
+      async updateClient(client, dbInboundId, oldEmail, clientId) {
         const data = {
           id: dbInboundId,
           settings: '{"clients": [' + client.toString() + ']}',
         };
-        await this.submit(`/panel/api/inbounds/updateClient/${clientId}`, data, clientModal);
+        if (!oldEmail && !clientId) return;
+        const url = oldEmail
+          ? `/panel/api/inbounds/updateClientByEmail?email=${encodeURIComponent(oldEmail)}`
+          : `/panel/api/inbounds/updateClient/${encodeURIComponent(clientId)}`;
+        await this.submit(url, data, clientModal);
       },
       resetTraffic(dbInboundId) {
         dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
@@ -2416,8 +2420,14 @@
       },
       delClient(dbInboundId, client, confirmation = true) {
         if (!PERMS.deleteClient) return;
-        dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
-        clientId = this.getClientId(dbInbound.protocol, client);
+        const dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
+        if (!dbInbound) return;
+        const email = client.email?.trim();
+        const clientId = email ? null : this.getClientId(dbInbound.protocol, client);
+        if (!email && !clientId) return;
+        const url = email
+          ? `/panel/api/inbounds/${dbInboundId}/delClientByEmail?email=${encodeURIComponent(email)}`
+          : `/panel/api/inbounds/${dbInboundId}/delClient/${encodeURIComponent(clientId)}`;
         if (confirmation) {
           this.$confirm({
             title: '{{ i18n "pages.inbounds.deleteClient"}}' + ' ' + client.email,
@@ -2425,10 +2435,10 @@
             class: themeSwitcher.currentTheme,
             okText: '{{ i18n "delete"}}',
             cancelText: '{{ i18n "cancel"}}',
-            onOk: () => this.submit(`/panel/api/inbounds/${dbInboundId}/delClient/${clientId}`),
+            onOk: () => this.submit(url),
           });
         } else {
-          this.submit(`/panel/api/inbounds/${dbInboundId}/delClient/${clientId}`);
+          this.submit(url);
         }
       },
       getSubGroupClients(dbInbounds, currentClient) {
@@ -2587,8 +2597,9 @@
           if (index < 0 || !clients[index]) return;
 
           clients[index].enable = typeof state === 'boolean' ? state : !!client.enable;
-          clientId = this.getClientId(dbInbound.protocol, clients[index]);
-          await this.updateClient(clients[index], dbInboundId, clientId);
+          const email = clients[index].email?.trim();
+          const clientId = email ? null : this.getClientId(dbInbound.protocol, clients[index]);
+          await this.updateClient(clients[index], dbInboundId, email, clientId);
         } finally {
           this.loading(false);
         }

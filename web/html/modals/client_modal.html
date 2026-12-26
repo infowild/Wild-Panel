@@ -67,6 +67,7 @@
         inbound: new Inbound(),
         clients: [],
         clientStats: [],
+        oldEmail: "",
         oldClientId: "",
         index: null,
         clientIps: null,
@@ -77,6 +78,7 @@
                     clientModal.confirm,
                     clientModalApp.client,
                     clientModal.dbInbound.id,
+                    clientModal.oldEmail,
                     clientModal.oldClientId,
                 );
             } else {
@@ -108,10 +110,9 @@
                 if (this.clients[index].expiryTime < 0) {
                     this.delayedStart = true;
                 }
-                this.oldClientId = this.getClientId(
-                    dbInbound.protocol,
-                    clients[index],
-                );
+                const original = this.clients[index];
+                this.oldEmail = original.email?.trim();
+                this.oldClientId = this.oldEmail ? null : this.getClientId(dbInbound.protocol, original);
             } else {
                 this.addClient(this.inbound, this.clients);
                 this.seedResellerQuota(this.clients[this.index]);

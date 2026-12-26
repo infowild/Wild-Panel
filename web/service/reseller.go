@@ -67,18 +67,20 @@ func gbToBytes(gb int) int64 {
 // negative traffic, and a SpentBytes that somehow went negative must not read as
 // balance on top of the allowance.
 func AvailableBytes(p model.ResellerProfile) int64 {
-	if p.Unlimited {
+	return resellerTrafficBalance(p, p.SpentBytes)
+}
+
+// RemainingBytes subtracts lifetime measured traffic from cumulative recharges.
+// Lifetime traffic survives resets of the reporting meter and account deletion.
+func RemainingBytes(p model.ResellerProfile) int64 {
+	return resellerTrafficBalance(p, p.LifetimeUsageBytes)
+}
+
+func resellerTrafficBalance(p model.ResellerProfile, used int64) int64 {
+	if p.Unlimited || p.AllowanceBytes <= 0 {
 		return 0
 	}
-	spent := p.SpentBytes
-	if spent < 0 {
-		spent = 0
-	}
-	available := p.AllowanceBytes - spent
-	if available < 0 {
-		return 0
-	}
-	return available
+	return max(0, p.AllowanceBytes-max(0, used))
 }
 
 // shortBy names the exact deficit, because "not enough traffic" leaves a reseller
@@ -556,7 +558,7 @@ func (s *ResellerService) PrepareClientCreate(user *model.User, data *model.Inbo
 // ledger has never seen. Resolving the stored client first is what makes a
 // rename priceable at all, and the caller finishes the job with RenameClient
 // once the write has landed.
-func (s *ResellerService) PrepareClientUpdate(user *model.User, data *model.Inbound, clientId string) (ChargeTicket, error) {
+func (s *ResellerService) PrepareClientUpdate(user *model.User, data *model.Inbound, oldEmail string) (ChargeTicket, error) {
 	if user == nil || !user.IsReseller {
 		return ChargeTicket{}, nil
 	}
@@ -569,9 +571,8 @@ func (s *ResellerService) PrepareClientUpdate(user *model.User, data *model.Inbo
 		return ChargeTicket{}, err
 	}
 
-	oldEmail, err := s.storedClientEmail(data.Id, clientId)
-	if err != nil {
-		return ChargeTicket{}, err
+	if oldEmail == "" {
+		return ChargeTicket{}, ErrClientNotOwned
 	}
 	// The account being edited must already be theirs. The route middleware only
 	// proves they can reach the INBOUND, which they share with admins, so it
@@ -659,6 +660,7 @@ type Balance struct {
 	AllowanceBytes     int64 `json:"allowanceBytes"`
 	SpentBytes         int64 `json:"spentBytes"`
 	AvailableBytes     int64 `json:"availableBytes"`
+	RemainingBytes     int64 `json:"remainingBytes"`
 	LifetimeUsageBytes int64 `json:"lifetimeUsageBytes"`
 }
 
@@ -679,6 +681,7 @@ func (s *ResellerService) BalanceFor(user *model.User) Balance {
 		AllowanceBytes:     p.AllowanceBytes,
 		SpentBytes:         p.SpentBytes,
 		AvailableBytes:     AvailableBytes(*p),
+		RemainingBytes:     RemainingBytes(*p),
 		LifetimeUsageBytes: p.LifetimeUsageBytes,
 	}
 }
@@ -695,30 +698,6 @@ func depletedAfter(ct *xray.ClientTraffic, total int64) bool {
 		return false
 	}
 	return ct.Up+ct.Down >= total
-}
-
-// storedClientEmail resolves a route's :clientId back to the email the ledger
-// keys on, using the same protocol-dependent identity field the inbound service
-// matches with.
-func (s *ResellerService) storedClientEmail(inboundId int, clientId string) (string, error) {
-	if clientId == "" {
-		return "", ErrClientNotOwned
-	}
-	var inboundService InboundService
-	inbound, err := inboundService.GetInbound(inboundId)
-	if err != nil || inbound == nil {
-		return "", ErrClientNotOwned
-	}
-	clients, err := inboundService.GetClients(inbound)
-	if err != nil {
-		return "", err
-	}
-	for _, c := range clients {
-		if clientIdentity(inbound.Protocol, c) == clientId {
-			return c.Email, nil
-		}
-	}
-	return "", ErrClientNotOwned
 }
 
 // reserve applies the quote: the balance move and the ownership row, in one
@@ -898,11 +877,13 @@ type ResellerView struct {
 	Enable          bool   `json:"enable"`
 	TwoFactorEnable bool   `json:"twoFactorEnable"`
 
-	AllowanceBytes int64 `json:"allowanceBytes"`
-	SpentBytes     int64 `json:"spentBytes"`
-	UsageBytes     int64 `json:"usageBytes"`
-	AvailableBytes int64 `json:"availableBytes"`
-	Unlimited      bool  `json:"unlimited"`
+	AllowanceBytes     int64 `json:"allowanceBytes"`
+	SpentBytes         int64 `json:"spentBytes"`
+	UsageBytes         int64 `json:"usageBytes"`
+	LifetimeUsageBytes int64 `json:"lifetimeUsageBytes"`
+	AvailableBytes     int64 `json:"availableBytes"`
+	RemainingBytes     int64 `json:"remainingBytes"`
+	Unlimited          bool  `json:"unlimited"`
 
 	DaysPerGB           int  `json:"daysPerGb"`
 	MinCreateGB         int  `json:"minCreateGb"`
@@ -1007,11 +988,6 @@ func (s *ResellerService) GetResellers(caller *model.User) ([]ResellerView, erro
 		if gs == nil {
 			gs = []int{} // marshal as [], not null: the UI ticks against it
 		}
-		// AvailableBytes, not a second copy of its arithmetic. The helper also folds
-		// a negative SpentBytes to zero (see its comment for why that clamp exists),
-		// which this open-coded version silently dropped — two answers to one money
-		// question, differing exactly where the balance is already corrupt.
-		available := AvailableBytes(p)
 		out = append(out, ResellerView{
 			Id:                  u.Id,
 			Username:            u.Username,
@@ -1021,7 +997,9 @@ func (s *ResellerService) GetResellers(caller *model.User) ([]ResellerView, erro
 			AllowanceBytes:      p.AllowanceBytes,
 			SpentBytes:          p.SpentBytes,
 			UsageBytes:          p.UsageBytes,
-			AvailableBytes:      available,
+			LifetimeUsageBytes:  p.LifetimeUsageBytes,
+			AvailableBytes:      AvailableBytes(p),
+			RemainingBytes:      RemainingBytes(p),
 			Unlimited:           p.Unlimited,
 			DaysPerGB:           p.DaysPerGB,
 			MinCreateGB:         p.MinCreateGB,
@@ -1258,16 +1236,21 @@ func (s *ResellerService) UpdateReseller(caller *model.User, id int, spec Resell
 // Recharge moves a reseller's allowance. Positive tops them up; negative takes
 // back, clamped so an allowance never goes below zero.
 func (s *ResellerService) Recharge(caller *model.User, id int, deltaBytes int64) error {
-	_, profile, err := s.manageable(caller, id)
-	if err != nil {
+	if _, _, err := s.manageable(caller, id); err != nil {
 		return err
 	}
-	next := profile.AllowanceBytes + deltaBytes
-	if next < 0 {
-		next = 0
+	query := database.GetDB().Model(&model.ResellerProfile{}).Where("user_id = ?", id)
+	if deltaBytes > 0 {
+		query = query.Where("COALESCE(allowance_bytes, 0) <= ?", math.MaxInt64-deltaBytes)
 	}
-	return database.GetDB().Model(&model.ResellerProfile{}).
-		Where("user_id = ?", id).Update("allowance_bytes", next).Error
+	result := query.UpdateColumn("allowance_bytes", gorm.Expr("MAX(0, COALESCE(allowance_bytes, 0) + ?)", deltaBytes))
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return common.NewError("reseller allowance could not be updated")
+	}
+	return nil
 }
 
 // ResetUsage clears only the reseller-local usage meter displayed on their

@@ -1843,23 +1843,10 @@ func (s *InboundService) AddInboundClient(data *model.Inbound) (bool, error) {
 	return needRestart, saveErr
 }
 
-// clientIdentityKey returns the settings-JSON field a protocol's clients are
-// IDENTIFIED by: the value the panel puts in /updateClient/:clientId and
-// /delClient/:clientId, and the one every lookup must match on.
-//
-// This switch used to be copy-pasted into five places (AddInbound, AddInboundClient,
-// UpdateInboundClient, DelInboundClient, getClientPrimaryKey) plus twice more in the
-// browser, and the copies drifted apart. The newer username+password protocols
-// (openconnect, sstp, ikev2) were added to the browser's list and to AddInbound's but
-// to none of the other three, so an edit was keyed on the password client-side while
-// the backend looked the account up by id. Nothing ever matched, and the edit came
-// back as "empty client ID"; the delete silently removed nobody. One function now,
-// and every id-keyed path goes through it.
+// clientIdentityKey returns the protocol-specific field used by the legacy
+// client-ID routes and by credential validation.
 func clientIdentityKey(protocol model.Protocol) string {
 	switch protocol {
-	// Username+password VPN protocols. The password is the identity rather than the
-	// username because the username is the field operators actually rename, and a key
-	// that moves mid-edit cannot be matched against the one the modal opened with.
 	case model.Trojan, model.L2TP, model.PPTP, model.OPENVPN, model.OPENCONNECT, model.SSTP, model.IKEV2:
 		return "password"
 	// Password-credential native Xray protocols. anytls authenticates on the password
@@ -1897,18 +1884,63 @@ func clientIdentity(protocol model.Protocol, client model.Client) string {
 	}
 }
 
-func (s *InboundService) getClientPrimaryKey(protocol model.Protocol, client model.Client) string {
-	return clientIdentity(protocol, client)
+// findInboundClient accepts a selector only when it matches exactly one account.
+// Credentials can be shared, and older databases can contain duplicate labels.
+func findInboundClient(inbound *model.Inbound, selector string, byEmail bool) ([]model.Client, int, error) {
+	if selector == "" || byEmail && strings.TrimSpace(selector) == "" {
+		return nil, -1, common.NewError("client selector is required")
+	}
+	var settings map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(inbound.Settings), &settings); err != nil {
+		return nil, -1, err
+	}
+	var clients []model.Client
+	if raw, ok := settings["clients"]; ok {
+		if err := json.Unmarshal(raw, &clients); err != nil {
+			return nil, -1, err
+		}
+	}
+	index := -1
+	for i, client := range clients {
+		matches := false
+		if byEmail {
+			matches = sameEmail(client.Email, selector)
+		} else {
+			matches = clientIdentity(inbound.Protocol, client) == selector
+		}
+		if !matches {
+			continue
+		}
+		if index >= 0 {
+			return nil, -1, common.NewError("client selector matches multiple accounts")
+		}
+		index = i
+	}
+	if index < 0 {
+		return nil, -1, common.NewError("client not found on inbound")
+	}
+	if email := clients[index].Email; !byEmail && strings.TrimSpace(email) != "" {
+		for i, client := range clients {
+			if i != index && sameEmail(client.Email, email) {
+				return nil, -1, common.NewError("client email matches multiple accounts")
+			}
+		}
+	}
+	return clients, index, nil
+}
+
+// ResolveClientEmail returns the stored email for authorization and accounting.
+func (s *InboundService) ResolveClientEmail(inbound *model.Inbound, selector string, byEmail bool) (string, error) {
+	clients, index, err := findInboundClient(inbound, selector, byEmail)
+	if err != nil {
+		return "", err
+	}
+	return clients[index].Email, nil
 }
 
 func (s *InboundService) writeBackClientSubID(sourceInboundID int, sourceProtocol model.Protocol, client model.Client, subID string) (bool, error) {
 	client.SubID = subID
 	client.UpdatedAt = time.Now().UnixMilli()
-	clientID := s.getClientPrimaryKey(sourceProtocol, client)
-	if clientID == "" {
-		return false, common.NewError("empty client ID")
-	}
-
 	settingsBytes, err := json.Marshal(map[string][]model.Client{
 		"clients": {client},
 	})
@@ -1920,7 +1952,10 @@ func (s *InboundService) writeBackClientSubID(sourceInboundID int, sourceProtoco
 		Id:       sourceInboundID,
 		Settings: string(settingsBytes),
 	}
-	return s.UpdateInboundClient(updatePayload, clientID)
+	if strings.TrimSpace(client.Email) != "" {
+		return s.UpdateInboundClientByEmail(updatePayload, client.Email)
+	}
+	return s.UpdateInboundClient(updatePayload, clientIdentity(sourceProtocol, client))
 }
 
 func (s *InboundService) generateRandomCredential(targetProtocol model.Protocol) string {
@@ -2141,129 +2176,98 @@ func (s *InboundService) CopyInboundClientsScoped(targetInboundID int, sourceInb
 }
 
 func (s *InboundService) DelInboundClient(inboundId int, clientId string) (bool, error) {
-	return s.delInboundClient(inboundId, clientId, false)
+	return s.delInboundClient(inboundId, clientId, false, false)
 }
 
-// DelInboundClientAllowHold is the reseller delete path: if this is the last
-// client on the inbound, it is replaced with a disabled hold stub rather than
-// refused.
+// DelInboundClientAllowHold leaves a disabled placeholder when deleting the last account.
 func (s *InboundService) DelInboundClientAllowHold(inboundId int, clientId string) (bool, error) {
-	return s.delInboundClient(inboundId, clientId, true)
+	return s.delInboundClient(inboundId, clientId, false, true)
 }
 
-func (s *InboundService) delInboundClient(inboundId int, clientId string, allowHoldStub bool) (bool, error) {
-	oldInbound, err := s.GetInbound(inboundId)
-	if err != nil {
-		logger.Error("Load Old Data Error")
-		return false, err
-	}
-	var settings map[string]any
-	err = json.Unmarshal([]byte(oldInbound.Settings), &settings)
+func (s *InboundService) delInboundClient(inboundId int, selector string, byEmail, allowHoldStub bool) (bool, error) {
+	inbound, err := s.GetInbound(inboundId)
 	if err != nil {
 		return false, err
 	}
-
-	email := ""
-	client_key := clientIdentityKey(oldInbound.Protocol)
-
-	interfaceClients, _ := settings["clients"].([]any)
-	newClients := make([]any, 0, len(interfaceClients))
-	needApiDel := false
-	matched := false
-	for _, client := range interfaceClients {
-		c, ok := client.(map[string]any)
-		if !ok {
-			newClients = append(newClients, client)
-			continue
-		}
-		// Comma-ok, not a bare assertion: a client stored without the identity field
-		// (an older record, or a protocol whose UI never wrote it) used to panic the
-		// whole request here rather than simply failing to match.
-		c_id, _ := c[client_key].(string)
-		if c_id != "" && c_id == clientId {
-			matched = true
-			email, _ = c["email"].(string)
-			needApiDel, _ = c["enable"].(bool)
-		} else {
-			newClients = append(newClients, client)
-		}
+	clients, index, err := findInboundClient(inbound, selector, byEmail)
+	if err != nil {
+		return false, err
 	}
+	client := clients[index]
 
-	// No match means the caller addressed a client that is not in this inbound.
-	// Reporting success while removing nobody is worse than an error: the row
-	// disappears from the table until the next refresh puts it back.
-	if !matched {
-		return false, common.NewError("client not found:", clientId)
+	var settings map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(inbound.Settings), &settings); err != nil {
+		return false, err
 	}
-
-	if len(newClients) == 0 && oldInbound.Protocol != model.WGC && oldInbound.Protocol != model.AWG {
+	var storedClients []json.RawMessage
+	if err := json.Unmarshal(settings["clients"], &storedClients); err != nil {
+		return false, err
+	}
+	storedClients = append(storedClients[:index], storedClients[index+1:]...)
+	if len(storedClients) == 0 && inbound.Protocol != model.WGC && inbound.Protocol != model.AWG {
 		if !allowHoldStub {
 			return false, common.NewError("no client remained in Inbound")
 		}
-		// A reseller's table is only THEIR accounts. Deleting the last one they
-		// sold would empty the inbound, which Xray refuses. Leave a disabled
-		// hold row the reseller does not own, so the account disappears from
-		// their page and the old config stops working.
-		newClients = []any{holdClientStub(oldInbound.Protocol, inboundId)}
-	}
-
-	db := database.GetDB()
-	// Adjust group baselines while the client still carries its group label in settings.
-	if email != "" {
-		if err := adjustGroupBaselinesForRemovedTraffic(db, []string{email}); err != nil {
-			logger.Warning("adjust group baselines:", err)
+		stub, err := json.Marshal(holdClientStub(inbound.Protocol, inboundId))
+		if err != nil {
+			return false, err
 		}
+		storedClients = []json.RawMessage{stub}
 	}
-
-	settings["clients"] = newClients
+	settings["clients"], err = json.Marshal(storedClients)
+	if err != nil {
+		return false, err
+	}
 	newSettings, err := json.MarshalIndent(settings, "", "  ")
 	if err != nil {
 		return false, err
 	}
 
-	oldInbound.Settings = string(newSettings)
-
-	err = s.DelClientIPs(db, email)
+	var traffic xray.ClientTraffic
+	err = database.GetDB().Transaction(func(tx *gorm.DB) error {
+		if client.Email != "" {
+			if err := tx.Where("inbound_id = ? AND email = ?", inboundId, client.Email).Take(&traffic).Error; err != nil {
+				return err
+			}
+			// The group lookup needs the original client settings and counters.
+			if err := adjustGroupBaselinesForRemovedTraffic(tx, []string{client.Email}); err != nil {
+				return err
+			}
+			if err := s.DelClientIPs(tx, client.Email); err != nil {
+				return err
+			}
+			if err := tx.Delete(&traffic).Error; err != nil {
+				return err
+			}
+		}
+		return saveClientSettings(tx, inbound, string(newSettings))
+	})
 	if err != nil {
-		logger.Error("Error in delete client IPs")
 		return false, err
 	}
-	needRestart := false
+	MarkDirtyForInbound(inbound)
+	if !client.Enable || !traffic.Enable || inbound.NodeId != 0 {
+		return false, nil
+	}
+	s.xrayApi.Init(xrayAPIPort())
+	defer s.xrayApi.Close()
+	if err := s.xrayApi.RemoveUser(inbound.Tag, client.Email); err != nil &&
+		!strings.Contains(err.Error(), fmt.Sprintf("User %s not found.", client.Email)) {
+		logger.Debug("Error in deleting client by api:", err)
+		return true, nil
+	}
+	return false, nil
+}
 
-	if len(email) > 0 {
-		notDepleted := true
-		err = db.Model(xray.ClientTraffic{}).Select("enable").Where("email = ?", email).First(&notDepleted).Error
-		if err != nil {
-			logger.Error("Get stats error")
-			return false, err
-		}
-		err = s.DelClientStat(db, email)
-		if err != nil {
-			logger.Error("Delete stats Data Error")
-			return false, err
-		}
-		if needApiDel && notDepleted && oldInbound.NodeId == 0 {
-			s.xrayApi.Init(xrayAPIPort())
-			err1 := s.xrayApi.RemoveUser(oldInbound.Tag, email)
-			if err1 == nil {
-				logger.Debug("Client deleted by api:", email)
-				needRestart = false
-			} else {
-				if strings.Contains(err1.Error(), fmt.Sprintf("User %s not found.", email)) {
-					logger.Debug("User is already deleted. Nothing to do more...")
-				} else {
-					logger.Debug("Error in deleting client by api:", err1)
-					needRestart = true
-				}
-			}
-			s.xrayApi.Close()
-		}
+func saveClientSettings(tx *gorm.DB, inbound *model.Inbound, settings string) error {
+	result := tx.Model(inbound).Where("settings = ?", inbound.Settings).Update("settings", settings)
+	if result.Error != nil {
+		return result.Error
 	}
-	saveErr := db.Save(oldInbound).Error
-	if saveErr == nil {
-		MarkDirtyForInbound(oldInbound)
+	if result.RowsAffected != 1 {
+		return common.NewError("inbound settings changed; reload and retry")
 	}
-	return needRestart, saveErr
+	return nil
 }
 
 // holdClientStub is a disabled client that keeps an inbound from having an empty
@@ -2289,6 +2293,14 @@ func holdClientStub(protocol model.Protocol, inboundId int) map[string]any {
 }
 
 func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId string) (bool, error) {
+	return s.updateInboundClient(data, clientId, false)
+}
+
+func (s *InboundService) UpdateInboundClientByEmail(data *model.Inbound, email string) (bool, error) {
+	return s.updateInboundClient(data, email, true)
+}
+
+func (s *InboundService) updateInboundClient(data *model.Inbound, selector string, byEmail bool) (bool, error) {
 	// TODO: check if TrafficReset field is updating
 	// Before anything parses the settings: interfaceClients[0] below replaces the
 	// stored client verbatim, so an email left untrimmed here is persisted.
@@ -2319,24 +2331,13 @@ func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId strin
 		return false, err
 	}
 
-	oldClients, err := s.GetClients(oldInbound)
+	oldClients, clientIndex, err := findInboundClient(oldInbound, selector, byEmail)
 	if err != nil {
 		return false, err
 	}
 
-	oldEmail := ""
-	newClientId := clientIdentity(oldInbound.Protocol, clients[0])
-	clientIndex := -1
-	for index, oldClient := range oldClients {
-		if clientId == clientIdentity(oldInbound.Protocol, oldClient) {
-			oldEmail = oldClient.Email
-			clientIndex = index
-			break
-		}
-	}
-
-	// Validate new client ID
-	if newClientId == "" || clientIndex == -1 {
+	oldEmail := oldClients[clientIndex].Email
+	if clientIdentity(oldInbound.Protocol, clients[0]) == "" {
 		return false, common.NewError("empty client ID")
 	}
 
@@ -2392,90 +2393,82 @@ func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId strin
 		}
 	}
 
-	var oldSettings map[string]any
-	err = json.Unmarshal([]byte(oldInbound.Settings), &oldSettings)
+	var oldSettings map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(oldInbound.Settings), &oldSettings); err != nil {
+		return false, err
+	}
+	var storedClients []json.RawMessage
+	if err := json.Unmarshal(oldSettings["clients"], &storedClients); err != nil {
+		return false, err
+	}
+	var previous map[string]any
+	if err := json.Unmarshal(storedClients[clientIndex], &previous); err != nil {
+		return false, err
+	}
+	newClient, ok := interfaceClients[0].(map[string]any)
+	if !ok {
+		return false, common.NewError("invalid client settings")
+	}
+	now := time.Now().UnixMilli()
+	created := previous["created_at"]
+	if created == nil {
+		created = now
+	}
+	newClient["created_at"] = created
+	newClient["updated_at"] = now
+	if slotPoolProtocol(oldInbound.Protocol) {
+		newClient["slot"] = slotOr(oldClients[clientIndex].Slot, clientIndex)
+	}
+	if oldInbound.Protocol == model.WGC || oldInbound.Protocol == model.AWG {
+		preserveWireGuardClientKeys(newClient, previous)
+	}
+	storedClients[clientIndex], err = json.Marshal(newClient)
 	if err != nil {
 		return false, err
 	}
-	settingsClients := oldSettings["clients"].([]any)
-	// Preserve created_at and set updated_at for the replacing client
-	var preservedCreated any
-	// The account's pool slot is carried from the entry being replaced, by POSITION not
-	// email: an edit may rename the email, and an account's address must not move because
-	// its label changed. Falls back to the old list index for an unstamped row, which is
-	// the address it has been using.
-	preservedSlot := clientIndex
-	if clientIndex >= 0 && clientIndex < len(settingsClients) {
-		if oldMap, ok := settingsClients[clientIndex].(map[string]any); ok {
-			if v, ok2 := oldMap["created_at"]; ok2 {
-				preservedCreated = v
-			}
-			if v, ok2 := oldMap["slot"].(float64); ok2 && v >= 0 {
-				preservedSlot = int(v)
-			}
-		}
+	oldSettings["clients"], err = json.Marshal(storedClients)
+	if err != nil {
+		return false, err
 	}
-	if len(interfaceClients) > 0 {
-		if newMap, ok := interfaceClients[0].(map[string]any); ok {
-			if preservedCreated == nil {
-				preservedCreated = time.Now().Unix() * 1000
-			}
-			newMap["created_at"] = preservedCreated
-			newMap["updated_at"] = time.Now().Unix() * 1000
-			if slotPoolProtocol(oldInbound.Protocol) {
-				newMap["slot"] = preservedSlot
-			}
-			if oldInbound.Protocol == model.WGC || oldInbound.Protocol == model.AWG {
-				if previous, ok := settingsClients[clientIndex].(map[string]any); ok {
-					preserveWireGuardClientKeys(newMap, previous)
-				}
-			}
-			interfaceClients[0] = newMap
-		}
-	}
-	settingsClients[clientIndex] = interfaceClients[0]
-	oldSettings["clients"] = settingsClients
 
 	newSettings, err := json.MarshalIndent(oldSettings, "", "  ")
 	if err != nil {
 		return false, err
 	}
 
-	oldInbound.Settings = string(newSettings)
-	db := database.GetDB()
-	tx := db.Begin()
-
-	defer func() {
-		if err != nil {
-			tx.Rollback()
-		} else {
-			tx.Commit()
+	err = database.GetDB().Transaction(func(tx *gorm.DB) error {
+		if err := saveClientSettings(tx, oldInbound, string(newSettings)); err != nil {
+			return err
 		}
-	}()
-
-	if len(clients[0].Email) > 0 {
-		if len(oldEmail) > 0 {
-			err = s.UpdateClientStat(tx, oldEmail, &clients[0])
-			if err != nil {
-				return false, err
+		if oldEmail != "" {
+			var foreignStats int64
+			if err := tx.Model(&xray.ClientTraffic{}).
+				Where("email = ? AND inbound_id <> ?", oldEmail, oldInbound.Id).
+				Count(&foreignStats).Error; err != nil {
+				return err
 			}
-			err = s.UpdateClientIPs(tx, oldEmail, clients[0].Email)
-			if err != nil {
-				return false, err
+			if foreignStats != 0 {
+				return common.NewError("client traffic belongs to a different inbound")
 			}
-		} else {
-			s.AddClientStat(tx, data.Id, &clients[0])
 		}
-	} else {
-		err = s.DelClientStat(tx, oldEmail)
-		if err != nil {
-			return false, err
+		if clients[0].Email != "" {
+			if oldEmail == "" {
+				return s.AddClientStat(tx, data.Id, &clients[0])
+			}
+			if err := s.UpdateClientStat(tx, oldEmail, &clients[0]); err != nil {
+				return err
+			}
+			return s.UpdateClientIPs(tx, oldEmail, clients[0].Email)
 		}
-		err = s.DelClientIPs(tx, oldEmail)
-		if err != nil {
-			return false, err
+		if err := s.DelClientStat(tx, oldEmail); err != nil {
+			return err
 		}
+		return s.DelClientIPs(tx, oldEmail)
+	})
+	if err != nil {
+		return false, err
 	}
+	MarkDirtyForInbound(oldInbound)
 	needRestart := false
 	if len(oldEmail) > 0 {
 		s.xrayApi.Init(xrayAPIPort())
@@ -2494,8 +2487,8 @@ func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId strin
 		}
 		if clients[0].Enable {
 			cipher := ""
-			if oldInbound.Protocol == "shadowsocks" {
-				cipher = oldSettings["method"].(string)
+			if oldInbound.Protocol == model.Shadowsocks {
+				_ = json.Unmarshal(oldSettings["method"], &cipher)
 			}
 			err1 := s.xrayApi.AddUser(string(oldInbound.Protocol), oldInbound.Tag, map[string]any{
 				"email":    clients[0].Email,
@@ -2519,11 +2512,7 @@ func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId strin
 		logger.Debug("Client old email not found")
 		needRestart = true
 	}
-	saveErr := tx.Save(oldInbound).Error
-	if saveErr == nil {
-		MarkDirtyForInbound(oldInbound)
-	}
-	return needRestart, saveErr
+	return needRestart, nil
 }
 
 // --- Bulk client operations ---------------------------------------------------
@@ -2594,9 +2583,8 @@ func bulkNumToInt64(v any) int64 {
 // skip toggles. It mutates each affected inbound's settings JSON in place and saves
 // it inside a single transaction. Returns the applied/skipped counts and the set of
 // protocols touched, so the caller can regenerate the right subsystems once.
-func (s *InboundService) BulkUpdateClients(req BulkClientUpdateRequest) (BulkClientUpdateResult, map[string]bool, error) {
-	result := BulkClientUpdateResult{}
-	touched := map[string]bool{}
+func (s *InboundService) BulkUpdateClients(req BulkClientUpdateRequest) (result BulkClientUpdateResult, touched map[string]bool, err error) {
+	touched = map[string]bool{}
 
 	switch req.Op {
 	case "addDays", "subDays", "addTraffic", "subTraffic", "enable", "disable", "delete", "freeze", "unfreeze":
@@ -2619,12 +2607,14 @@ func (s *InboundService) BulkUpdateClients(req BulkClientUpdateRequest) (BulkCli
 	now := time.Now().Unix() * 1000
 	db := database.GetDB()
 	tx := db.Begin()
-	var err error
+	if tx.Error != nil {
+		return result, touched, tx.Error
+	}
 	defer func() {
 		if err != nil {
 			tx.Rollback()
 		} else {
-			tx.Commit()
+			err = tx.Commit().Error
 		}
 	}()
 
@@ -2641,6 +2631,9 @@ func (s *InboundService) BulkUpdateClients(req BulkClientUpdateRequest) (BulkCli
 		clientsAny, ok := settings["clients"].([]any)
 		if !ok {
 			continue
+		}
+		if err = requireUniqueClientTargets(clientsAny, emails); err != nil {
+			return result, touched, err
 		}
 		changed := false
 		if req.Op == "delete" {
@@ -2743,13 +2736,35 @@ func (s *InboundService) BulkUpdateClients(req BulkClientUpdateRequest) (BulkCli
 		if newSettings, err = json.MarshalIndent(settings, "", "  "); err != nil {
 			return result, touched, err
 		}
-		inbound.Settings = string(newSettings)
-		if err = tx.Save(inbound).Error; err != nil {
+		if err = saveClientSettings(tx, inbound, string(newSettings)); err != nil {
 			return result, touched, err
 		}
 		touched[string(inbound.Protocol)] = true
 	}
 	return result, touched, nil
+}
+
+func requireUniqueClientTargets(clients []any, targets map[string]bool) error {
+	selected := make(map[string]bool, len(targets))
+	for email := range targets {
+		if key := strings.ToLower(strings.TrimSpace(email)); key != "" {
+			selected[key] = true
+		}
+	}
+	seen := make(map[string]bool, len(targets))
+	for _, entry := range clients {
+		client, _ := entry.(map[string]any)
+		email, _ := client["email"].(string)
+		key := strings.ToLower(strings.TrimSpace(email))
+		if !selected[key] {
+			continue
+		}
+		if seen[key] {
+			return common.NewError("client email matches multiple accounts")
+		}
+		seen[key] = true
+	}
+	return nil
 }
 
 // bulkClientSkipped reports whether a client is excluded by the request's skip
@@ -3443,49 +3458,7 @@ func (s *InboundService) SetClientTelegramUserID(trafficId int, tgId int64) (boo
 		return false, common.NewError("Inbound Not Found For Traffic ID:", trafficId)
 	}
 
-	clientEmail := traffic.Email
-
-	oldClients, err := s.GetClients(inbound)
-	if err != nil {
-		return false, err
-	}
-
-	clientId := ""
-
-	for _, oldClient := range oldClients {
-		if oldClient.Email == clientEmail {
-			clientId = clientIdentity(inbound.Protocol, oldClient)
-			break
-		}
-	}
-
-	if len(clientId) == 0 {
-		return false, common.NewError("Client Not Found For Email:", clientEmail)
-	}
-
-	var settings map[string]any
-	err = json.Unmarshal([]byte(inbound.Settings), &settings)
-	if err != nil {
-		return false, err
-	}
-	clients := settings["clients"].([]any)
-	var newClients []any
-	for client_index := range clients {
-		c := clients[client_index].(map[string]any)
-		if c["email"] == clientEmail {
-			c["tgId"] = tgId
-			c["updated_at"] = time.Now().Unix() * 1000
-			newClients = append(newClients, any(c))
-		}
-	}
-	settings["clients"] = newClients
-	modifiedSettings, err := json.MarshalIndent(settings, "", "  ")
-	if err != nil {
-		return false, err
-	}
-	inbound.Settings = string(modifiedSettings)
-	needRestart, err := s.UpdateInboundClient(inbound, clientId)
-	return needRestart, err
+	return s.updateStoredClientField(inbound, traffic.Email, "tgId", tgId)
 }
 
 func (s *InboundService) checkIsEnabledByEmail(clientEmail string) (bool, error) {
@@ -3523,54 +3496,16 @@ func (s *InboundService) ToggleClientEnableByEmail(clientEmail string) (bool, bo
 		return false, false, common.NewError("Inbound Not Found For Email:", clientEmail)
 	}
 
-	oldClients, err := s.GetClients(inbound)
+	clients, index, err := findInboundClient(inbound, clientEmail, true)
 	if err != nil {
 		return false, false, err
 	}
-
-	clientId := ""
-	clientOldEnabled := false
-
-	for _, oldClient := range oldClients {
-		if oldClient.Email == clientEmail {
-			clientId = clientIdentity(inbound.Protocol, oldClient)
-			clientOldEnabled = oldClient.Enable
-			break
-		}
-	}
-
-	if len(clientId) == 0 {
-		return false, false, common.NewError("Client Not Found For Email:", clientEmail)
-	}
-
-	var settings map[string]any
-	err = json.Unmarshal([]byte(inbound.Settings), &settings)
-	if err != nil {
-		return false, false, err
-	}
-	clients := settings["clients"].([]any)
-	var newClients []any
-	for client_index := range clients {
-		c := clients[client_index].(map[string]any)
-		if c["email"] == clientEmail {
-			c["enable"] = !clientOldEnabled
-			c["updated_at"] = time.Now().Unix() * 1000
-			newClients = append(newClients, any(c))
-		}
-	}
-	settings["clients"] = newClients
-	modifiedSettings, err := json.MarshalIndent(settings, "", "  ")
-	if err != nil {
-		return false, false, err
-	}
-	inbound.Settings = string(modifiedSettings)
-
-	needRestart, err := s.UpdateInboundClient(inbound, clientId)
+	enabled := !clients[index].Enable
+	needRestart, err := s.updateStoredClientField(inbound, clientEmail, "enable", enabled)
 	if err != nil {
 		return false, needRestart, err
 	}
-
-	return !clientOldEnabled, needRestart, nil
+	return enabled, needRestart, nil
 }
 
 // SetClientEnableByEmail sets client enable state to desired value; returns (changed, needRestart, error)
@@ -3590,162 +3525,54 @@ func (s *InboundService) SetClientEnableByEmail(clientEmail string, enable bool)
 }
 
 func (s *InboundService) ResetClientIpLimitByEmail(clientEmail string, count int) (bool, error) {
-	_, inbound, err := s.GetClientInboundByEmail(clientEmail)
-	if err != nil {
-		return false, err
-	}
-	if inbound == nil {
-		return false, common.NewError("Inbound Not Found For Email:", clientEmail)
-	}
-
-	oldClients, err := s.GetClients(inbound)
-	if err != nil {
-		return false, err
-	}
-
-	clientId := ""
-
-	for _, oldClient := range oldClients {
-		if oldClient.Email == clientEmail {
-			clientId = clientIdentity(inbound.Protocol, oldClient)
-			break
-		}
-	}
-
-	if len(clientId) == 0 {
-		return false, common.NewError("Client Not Found For Email:", clientEmail)
-	}
-
-	var settings map[string]any
-	err = json.Unmarshal([]byte(inbound.Settings), &settings)
-	if err != nil {
-		return false, err
-	}
-	clients := settings["clients"].([]any)
-	var newClients []any
-	for client_index := range clients {
-		c := clients[client_index].(map[string]any)
-		if c["email"] == clientEmail {
-			c["limitIp"] = count
-			c["updated_at"] = time.Now().Unix() * 1000
-			newClients = append(newClients, any(c))
-		}
-	}
-	settings["clients"] = newClients
-	modifiedSettings, err := json.MarshalIndent(settings, "", "  ")
-	if err != nil {
-		return false, err
-	}
-	inbound.Settings = string(modifiedSettings)
-	needRestart, err := s.UpdateInboundClient(inbound, clientId)
-	return needRestart, err
+	return s.updateClientFieldByEmail(clientEmail, "limitIp", count)
 }
 
-func (s *InboundService) ResetClientExpiryTimeByEmail(clientEmail string, expiry_time int64) (bool, error) {
-	_, inbound, err := s.GetClientInboundByEmail(clientEmail)
-	if err != nil {
-		return false, err
-	}
-	if inbound == nil {
-		return false, common.NewError("Inbound Not Found For Email:", clientEmail)
-	}
-
-	oldClients, err := s.GetClients(inbound)
-	if err != nil {
-		return false, err
-	}
-
-	clientId := ""
-
-	for _, oldClient := range oldClients {
-		if oldClient.Email == clientEmail {
-			clientId = clientIdentity(inbound.Protocol, oldClient)
-			break
-		}
-	}
-
-	if len(clientId) == 0 {
-		return false, common.NewError("Client Not Found For Email:", clientEmail)
-	}
-
-	var settings map[string]any
-	err = json.Unmarshal([]byte(inbound.Settings), &settings)
-	if err != nil {
-		return false, err
-	}
-	clients := settings["clients"].([]any)
-	var newClients []any
-	for client_index := range clients {
-		c := clients[client_index].(map[string]any)
-		if c["email"] == clientEmail {
-			c["expiryTime"] = expiry_time
-			c["updated_at"] = time.Now().Unix() * 1000
-			newClients = append(newClients, any(c))
-		}
-	}
-	settings["clients"] = newClients
-	modifiedSettings, err := json.MarshalIndent(settings, "", "  ")
-	if err != nil {
-		return false, err
-	}
-	inbound.Settings = string(modifiedSettings)
-	needRestart, err := s.UpdateInboundClient(inbound, clientId)
-	return needRestart, err
+func (s *InboundService) ResetClientExpiryTimeByEmail(clientEmail string, expiryTime int64) (bool, error) {
+	return s.updateClientFieldByEmail(clientEmail, "expiryTime", expiryTime)
 }
 
 func (s *InboundService) ResetClientTrafficLimitByEmail(clientEmail string, totalGB int) (bool, error) {
 	if totalGB < 0 {
 		return false, common.NewError("totalGB must be >= 0")
 	}
-	_, inbound, err := s.GetClientInboundByEmail(clientEmail)
+	return s.updateClientFieldByEmail(clientEmail, "totalGB", int64(totalGB)*1024*1024*1024)
+}
+
+func (s *InboundService) updateClientFieldByEmail(email, field string, value any) (bool, error) {
+	_, inbound, err := s.GetClientInboundByEmail(email)
 	if err != nil {
 		return false, err
 	}
 	if inbound == nil {
-		return false, common.NewError("Inbound Not Found For Email:", clientEmail)
+		return false, common.NewError("Inbound Not Found For Email:", email)
 	}
+	return s.updateStoredClientField(inbound, email, field, value)
+}
 
-	oldClients, err := s.GetClients(inbound)
+func (s *InboundService) updateStoredClientField(inbound *model.Inbound, email, field string, value any) (bool, error) {
+	_, index, err := findInboundClient(inbound, email, true)
 	if err != nil {
 		return false, err
 	}
-
-	clientId := ""
-
-	for _, oldClient := range oldClients {
-		if oldClient.Email == clientEmail {
-			clientId = clientIdentity(inbound.Protocol, oldClient)
-			break
-		}
+	var settings map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(inbound.Settings), &settings); err != nil {
+		return false, err
 	}
-
-	if len(clientId) == 0 {
-		return false, common.NewError("Client Not Found For Email:", clientEmail)
+	var clients []map[string]json.RawMessage
+	if err := json.Unmarshal(settings["clients"], &clients); err != nil {
+		return false, err
 	}
-
-	var settings map[string]any
-	err = json.Unmarshal([]byte(inbound.Settings), &settings)
+	client := clients[index]
+	client[field], err = json.Marshal(value)
 	if err != nil {
 		return false, err
 	}
-	clients := settings["clients"].([]any)
-	var newClients []any
-	for client_index := range clients {
-		c := clients[client_index].(map[string]any)
-		if c["email"] == clientEmail {
-			c["totalGB"] = totalGB * 1024 * 1024 * 1024
-			c["updated_at"] = time.Now().Unix() * 1000
-			newClients = append(newClients, any(c))
-		}
-	}
-	settings["clients"] = newClients
-	modifiedSettings, err := json.MarshalIndent(settings, "", "  ")
+	encoded, err := json.Marshal(map[string][]map[string]json.RawMessage{"clients": {client}})
 	if err != nil {
 		return false, err
 	}
-	inbound.Settings = string(modifiedSettings)
-	needRestart, err := s.UpdateInboundClient(inbound, clientId)
-	return needRestart, err
+	return s.UpdateInboundClientByEmail(&model.Inbound{Id: inbound.Id, Settings: string(encoded)}, email)
 }
 
 func (s *InboundService) ResetClientTrafficByEmail(clientEmail string) error {
@@ -3912,9 +3739,12 @@ func (s *InboundService) DelDepletedClients(id int) error {
 func (s *InboundService) DelDepletedClientsScoped(id int, onlyEmails map[string]bool) (deleted []string, err error) {
 	db := database.GetDB()
 	tx := db.Begin()
+	if tx.Error != nil {
+		return nil, tx.Error
+	}
 	defer func() {
 		if err == nil {
-			tx.Commit()
+			err = tx.Commit().Error
 		} else {
 			tx.Rollback()
 		}
@@ -3933,26 +3763,26 @@ func (s *InboundService) DelDepletedClientsScoped(id int, onlyEmails map[string]
 	depletedClients := []xray.ClientTraffic{}
 	err = db.Model(xray.ClientTraffic{}).
 		Where(depletedWhere, id, now).
-		Select("inbound_id, GROUP_CONCAT(email) as email").
-		Group("inbound_id").
+		Select("inbound_id", "email").
 		Find(&depletedClients).Error
 	if err != nil {
 		return nil, err
 	}
 
-	deleted = []string{}
+	byInbound := make(map[int]map[string]bool)
 	for _, depletedClient := range depletedClients {
-		emails := []string{}
-		for _, email := range strings.Split(depletedClient.Email, ",") {
-			if onlyEmails == nil || ResellerOwnsEmail(onlyEmails, email) {
-				emails = append(emails, email)
-			}
-		}
-		// Every depleted account on this inbound belongs to someone else.
-		if len(emails) == 0 {
+		if depletedClient.Email == "" || onlyEmails != nil && !ResellerOwnsEmail(onlyEmails, depletedClient.Email) {
 			continue
 		}
-		oldInbound, err := s.GetInbound(depletedClient.InboundId)
+		if byInbound[depletedClient.InboundId] == nil {
+			byInbound[depletedClient.InboundId] = make(map[string]bool)
+		}
+		byInbound[depletedClient.InboundId][depletedClient.Email] = true
+	}
+
+	deleted = []string{}
+	for inboundId, emails := range byInbound {
+		oldInbound, err := s.GetInbound(inboundId)
 		if err != nil {
 			return nil, err
 		}
@@ -3966,7 +3796,11 @@ func (s *InboundService) DelDepletedClientsScoped(id int, onlyEmails map[string]
 		// to skip, not a panic to take the whole request down with, and this path is
 		// now reachable by a role that does not own the inbound it is sweeping.
 		oldClients, _ := oldSettings["clients"].([]any)
+		if err := requireUniqueClientTargets(oldClients, emails); err != nil {
+			return nil, err
+		}
 		var newClients []any
+		var removed []string
 		for _, client := range oldClients {
 			c, ok := client.(map[string]any)
 			if !ok {
@@ -3974,23 +3808,23 @@ func (s *InboundService) DelDepletedClientsScoped(id int, onlyEmails map[string]
 				continue
 			}
 			cEmail, _ := c["email"].(string)
-			deplete := false
-			for _, email := range emails {
-				if email == cEmail {
-					deplete = true
-					break
-				}
-			}
-			if !deplete {
+			if emails[cEmail] {
+				removed = append(removed, cEmail)
+			} else {
 				newClients = append(newClients, client)
 			}
+		}
+		if len(removed) == 0 {
+			continue
 		}
 		// Delete inbound if no client remains. Never on a scoped sweep: the reseller
 		// owns accounts, not the inbound, and emptying their last one must not take
 		// an object shared with the admin who does own it.
 		if len(newClients) == 0 && onlyEmails == nil {
-			s.DelInbound(depletedClient.InboundId)
-			deleted = append(deleted, emails...)
+			if _, err := s.DelInbound(inboundId); err != nil {
+				return nil, err
+			}
+			deleted = append(deleted, removed...)
 			continue
 		}
 		if newClients == nil {
@@ -4003,12 +3837,11 @@ func (s *InboundService) DelDepletedClientsScoped(id int, onlyEmails map[string]
 			return nil, err
 		}
 
-		oldInbound.Settings = string(newSettings)
-		err = tx.Save(oldInbound).Error
+		err = saveClientSettings(tx, oldInbound, string(newSettings))
 		if err != nil {
 			return nil, err
 		}
-		deleted = append(deleted, emails...)
+		deleted = append(deleted, removed...)
 	}
 
 	// Delete stats only for truly depleted clients, and on a scoped sweep only for
@@ -4675,50 +4508,10 @@ func (s *InboundService) FilterAndSortClientEmails(emails []string) ([]string, [
 	return validEmails, extraEmails, nil
 }
 func (s *InboundService) DelInboundClientByEmail(inboundId int, email string) (bool, error) {
-	return s.delInboundClientByEmail(inboundId, email, false)
+	return s.delInboundClient(inboundId, email, true, false)
 }
 
 // DelInboundClientByEmailAllowHold is the reseller delete-by-email path.
 func (s *InboundService) DelInboundClientByEmailAllowHold(inboundId int, email string) (bool, error) {
-	return s.delInboundClientByEmail(inboundId, email, true)
-}
-
-func (s *InboundService) delInboundClientByEmail(inboundId int, email string, allowHoldStub bool) (bool, error) {
-	oldInbound, err := s.GetInbound(inboundId)
-	if err != nil {
-		logger.Error("Load Old Data Error")
-		return false, err
-	}
-
-	var settings map[string]any
-	if err := json.Unmarshal([]byte(oldInbound.Settings), &settings); err != nil {
-		return false, err
-	}
-
-	interfaceClients, ok := settings["clients"].([]any)
-	if !ok {
-		return false, common.NewError("invalid clients format in inbound settings")
-	}
-
-	clientKey := clientIdentityKey(oldInbound.Protocol)
-	clientId := ""
-	for _, client := range interfaceClients {
-		c, ok := client.(map[string]any)
-		if !ok {
-			continue
-		}
-		cEmail, _ := c["email"].(string)
-		if !sameEmail(cEmail, email) {
-			continue
-		}
-		clientId, _ = c[clientKey].(string)
-		if clientId == "" {
-			clientId = cEmail
-		}
-		break
-	}
-	if clientId == "" {
-		return false, common.NewError(fmt.Sprintf("client with email %s not found", email))
-	}
-	return s.delInboundClient(inboundId, clientId, allowHoldStub)
+	return s.delInboundClient(inboundId, email, true, true)
 }

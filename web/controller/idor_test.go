@@ -463,6 +463,32 @@ func (f *resellerFixture) spent(t *testing.T) int64 {
 }
 
 func TestResellerIsolation(t *testing.T) {
+	t.Run("balance reports remaining purchases after measured consumption", func(t *testing.T) {
+		f := newResellerFixture(t)
+		if err := database.GetDB().Model(&model.ResellerProfile{}).Where("user_id = ?", f.sara.Id).
+			UpdateColumn("lifetime_usage_bytes", 3*testGB).Error; err != nil {
+			t.Fatal(err)
+		}
+		const path = "/panel/api/inbounds/resellerBalance"
+		w := f.as(t, f.sara, http.MethodGet, path, "")
+		var response struct {
+			Success bool `json:"success"`
+			Obj     struct {
+				IsReseller         bool  `json:"isReseller"`
+				RemainingBytes     int64 `json:"remainingBytes"`
+				AvailableBytes     int64 `json:"availableBytes"`
+				LifetimeUsageBytes int64 `json:"lifetimeUsageBytes"`
+			} `json:"obj"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		if !response.Success || !response.Obj.IsReseller || response.Obj.RemainingBytes != 97*testGB ||
+			response.Obj.AvailableBytes != 90*testGB || response.Obj.LifetimeUsageBytes != 3*testGB {
+			t.Fatalf("unexpected reseller balance: %s", w.Body.String())
+		}
+	})
+
 	gin.SetMode(gin.TestMode)
 
 	t.Run("cannot mutate inbound configuration", func(t *testing.T) {
@@ -606,7 +632,15 @@ func TestResellerIsolation(t *testing.T) {
 			"settings": {`{"clients":[{"id":"ali-uuid","email":"ali-client",` +
 				`"enable":true,"totalGB":1073741824000}]}`},
 		}.Encode()
-		f.as(t, f.sara, http.MethodPost, "/panel/api/inbounds/updateClient/ali-uuid", body)
+		for _, path := range []string{
+			"/panel/api/inbounds/updateClient/ali-uuid",
+			"/panel/api/inbounds/updateClientByEmail?email=" + url.QueryEscape(f.aliEmail),
+		} {
+			w := f.as(t, f.sara, http.MethodPost, path, body)
+			if strings.Contains(w.Body.String(), `"success":true`) {
+				t.Errorf("a reseller's edit of another account succeeded at %s", path)
+			}
+		}
 
 		if strings.Contains(f.aliSettings(t), "1073741824000") {
 			t.Error("a reseller rewrote Ali's account quota on an inbound they merely share")
@@ -629,6 +663,11 @@ func TestResellerIsolation(t *testing.T) {
 			fmt.Sprintf("/panel/api/inbounds/%d/delClientByEmail/%s", f.aliInbound.Id, f.aliEmail), "")
 		if !strings.Contains(f.aliSettings(t), "ali-client") {
 			t.Error("a reseller deleted Ali's account by email off a shared inbound")
+		}
+		w := f.as(t, f.sara, http.MethodPost,
+			fmt.Sprintf("/panel/api/inbounds/%d/delClientByEmail?email=%s", f.aliInbound.Id, url.QueryEscape(f.aliEmail)), "")
+		if strings.Contains(w.Body.String(), `"success":true`) || !strings.Contains(f.aliSettings(t), f.aliEmail) {
+			t.Error("a reseller deleted Ali's account using the email query route")
 		}
 	})
 
@@ -937,7 +976,7 @@ func TestResellerIsolation(t *testing.T) {
 		zeroUsage(t, f.saraEmail)
 
 		w := f.as(t, f.sara, http.MethodPost,
-			fmt.Sprintf("/panel/api/inbounds/%d/delClient/sara-uuid", f.aliInbound.Id), "")
+			fmt.Sprintf("/panel/api/inbounds/%d/delClientByEmail?email=%s", f.aliInbound.Id, url.QueryEscape(f.saraEmail)), "")
 		if !strings.Contains(w.Body.String(), `"success":true`) {
 			t.Fatalf("a reseller could not delete their OWN account: %s", w.Body.String())
 		}

@@ -22,12 +22,6 @@
               </div>
             </div>
 
-              <!-- One card per reseller, not a row. Eleven columns of levers in a
-                   fixed-width table had nowhere to put the status tag, so it broke
-                   into the balance cell; and the balance, which is the whole point
-                   of the page, read as just another narrow column. The card leads
-                   with what is left to sell and demotes the levers to spec rows,
-                   borrowing the Overview's vocabulary rather than inventing one. -->
               <div class="bo-cards" v-if="resellers.length">
                 <article class="bo-tile bo-rs" v-for="reseller in resellers" :key="reseller.id">
                   <div class="bo-rs-head">
@@ -84,18 +78,24 @@
                       <div class="bo-rs-bal-label">
                         {{ i18n "pages.resellers.allocated" }}: [[ fmtBytes(reseller.spentBytes) ]]
                       </div>
+                      <div class="bo-rs-bal-label">
+                        {{ i18n "pages.resellers.usage" }}: [[ fmtBytes(reseller.lifetimeUsageBytes) ]]
+                      </div>
                     </template>
                     <template v-else>
-                      <div class="bo-rs-bal-val" :class="reseller.availableBytes > 0 ? 'bo-ok' : 'bo-warn'">
-                        [[ fmtBytes(reseller.availableBytes) ]]
+                      <div class="bo-rs-bal-val" :class="reseller.remainingBytes > 0 ? 'bo-ok' : 'bo-warn'">
+                        [[ fmtBytes(reseller.remainingBytes) ]]
                       </div>
-                      <div class="bo-rs-bal-label">{{ i18n "pages.resellers.available" }}</div>
+                      <div class="bo-rs-bal-label">{{ i18n "pages.resellers.remainingAfterUsage" }}</div>
                       <a-progress :percent="usedPercent(reseller)" :show-info="false" size="small"
                         :status="usedPercent(reseller) >= 100 ? 'exception' : 'normal'"
                         :style="{ marginTop: '6px' }"></a-progress>
                       <div class="bo-rs-bal-label">
-                        {{ i18n "pages.resellers.allocated" }}:
-                        [[ fmtBytes(reseller.spentBytes) ]] / [[ fmtBytes(reseller.allowanceBytes) ]]
+                        {{ i18n "pages.resellers.usage" }}:
+                        [[ fmtBytes(reseller.lifetimeUsageBytes) ]] / [[ fmtBytes(reseller.allowanceBytes) ]]
+                      </div>
+                      <div class="bo-rs-bal-label">
+                        {{ i18n "pages.resellers.availableForSale" }}: [[ fmtBytes(reseller.availableBytes) ]]
                       </div>
                     </template>
                   </div>
@@ -103,7 +103,7 @@
                   <dl class="bo-spec">
                     <div class="bo-spec-row">
                       <span class="bo-spec-ico bo-spec-ico--kernel"><svg class="bo-icon bo-icon-14" aria-hidden="true"><use href="#bo-i-gauge"></use></svg></span>
-                      <dt class="bo-spec-key">{{ i18n "pages.resellers.usage" }}</dt>
+                      <dt class="bo-spec-key">{{ i18n "pages.resellers.usageSinceReset" }}</dt>
                       <dd class="bo-spec-val num">[[ fmtBytes(reseller.usageBytes) ]]</dd>
                     </div>
                     <div class="bo-spec-row">
@@ -201,8 +201,9 @@
           <a-form-item label='{{ i18n "pages.resellers.username" }}'>
             <span>[[ recharge.username ]]</span>
           </a-form-item>
-          <a-form-item label='{{ i18n "pages.resellers.available" }}'>
-            <span>[[ fmtBytes(recharge.availableBytes) ]]</span>
+          <a-form-item label='{{ i18n "pages.resellers.remainingAfterUsage" }}'>
+            <span v-if="recharge.unlimited">{{ i18n "pages.resellers.unlimited" }}</span>
+            <span v-else>[[ fmtBytes(recharge.remainingBytes) ]]</span>
           </a-form-item>
           <!-- Negative is allowed on purpose: an admin who over-credited needs to take it
                back, and the server is the one that refuses to cut below what is already sold. -->
@@ -263,7 +264,7 @@
       spinning: false,
       resellers: [],
       allInbounds: [],
-      recharge: { visible: false, confirmLoading: false, id: 0, username: '', availableBytes: 0, gb: 0 },
+      recharge: { visible: false, confirmLoading: false, id: 0, username: '', remainingBytes: 0, unlimited: false, gb: 0 },
       // Cascade-or-keep choice for deleting a reseller that still owns accounts;
       // mode defaults to the non-destructive 'keep'.
       del: { visible: false, confirmLoading: false, id: 0, username: '', clientCount: 0, mode: 'keep' },
@@ -295,8 +296,8 @@
       usedPercent(reseller) {
         const total = Number(reseller.allowanceBytes) || 0;
         if (total <= 0) return 0;
-        const spent = Number(reseller.spentBytes) || 0;
-        return Math.min(100, Math.round((spent / total) * 100));
+        const used = Number(reseller.lifetimeUsageBytes) || 0;
+        return Math.max(0, Math.min(100, Math.round((used / total) * 100)));
       },
       openAdd() {
         resellerModal.show({
@@ -337,7 +338,8 @@
           confirmLoading: false,
           id: reseller.id,
           username: reseller.username,
-          availableBytes: Number(reseller.availableBytes) || 0,
+          remainingBytes: Number(reseller.remainingBytes) || 0,
+          unlimited: !!reseller.unlimited,
           gb: 0,
         };
       },

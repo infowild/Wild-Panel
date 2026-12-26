@@ -84,6 +84,7 @@ func (a *InboundController) initRouter(g *gin.RouterGroup) {
 	g.POST("/:id/copyClients", requirePerm(model.PermCreateClient), owns, a.copyInboundClients)
 	g.POST("/:id/delClient/:clientId", requirePerm(model.PermDeleteClient), owns, a.delInboundClient)
 	g.POST("/updateClient/:clientId", requirePerm(model.PermEditClient), a.updateInboundClient)
+	g.POST("/updateClientByEmail", requirePerm(model.PermEditClient), a.updateInboundClientByEmail)
 	g.POST("/bulkUpdateClients", requirePerm(model.PermBulkOperation), a.bulkUpdateClients)
 	g.POST("/bulkPreview", requirePerm(model.PermBulkOperation), a.bulkPreview)
 	// ownsClient as well as owns: the service resolves this one by :email and ignores
@@ -97,6 +98,7 @@ func (a *InboundController) initRouter(g *gin.RouterGroup) {
 	g.POST("/lastOnline", read, a.lastOnline)
 	g.POST("/updateClientTraffic/:email", requirePerm(model.PermEditClient), ownsClient, a.updateClientTraffic)
 	g.POST("/:id/delClientByEmail/:email", requirePerm(model.PermDeleteClient), owns, a.delInboundClientByEmail)
+	g.POST("/:id/delClientByEmail", requirePerm(model.PermDeleteClient), owns, a.delInboundClientByEmail)
 	g.GET("/:id/ovpn/:proto", read, owns, a.downloadOvpn)
 	g.POST("/:id/generate-openvpn-certs", requirePerm(model.PermEditInbound), owns, a.generateOpenVpnCerts)
 	// id-less variant so certs can be generated for a not-yet-saved inbound
@@ -1001,37 +1003,41 @@ func (a *InboundController) copyInboundClients(c *gin.Context) {
 	}
 }
 
-// delInboundClient deletes a client from an inbound by inbound ID and client ID.
+// delInboundClient handles the legacy client-ID route.
 func (a *InboundController) delInboundClient(c *gin.Context) {
+	a.deleteInboundClient(c, c.Param("clientId"), false)
+}
+
+func (a *InboundController) deleteInboundClient(c *gin.Context, selector string, byEmail bool) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
-		jsonMsg(c, I18nWeb(c, "pages.inbounds.toasts.inboundUpdateSuccess"), err)
+		jsonMsg(c, I18nWeb(c, "somethingWentWrong"), err)
 		return
 	}
-	clientId := c.Param("clientId")
-
-	oldInbound, _ := a.inboundService.GetInbound(id)
-	// Resolved before the delete, while the client still exists, and used for two
-	// separate jobs: proving the caller may delete this account at all, and naming
-	// the ledger row to refund afterwards.
-	email := a.clientEmailOnInbound(oldInbound, clientId)
-	// deleteClient plus the inbound grant is everything this route checked, and a
-	// reseller holds both for an inbound they merely share, so the account-level
-	// question has to be asked here.
+	oldInbound, err := a.inboundService.GetInbound(id)
+	if err != nil {
+		jsonMsg(c, I18nWeb(c, "pages.inbounds.notFound"), err)
+		return
+	}
+	email, err := a.inboundService.ResolveClientEmail(oldInbound, selector, byEmail)
+	if err != nil {
+		jsonMsg(c, I18nWeb(c, "somethingWentWrong"), err)
+		return
+	}
 	if !a.callerMayTouchClient(c, email) {
 		jsonMsg(c, I18nWeb(c, "pages.inbounds.notFound"), errNotOwned)
 		return
 	}
 
-	// Read while the traffic row still exists: the delete destroys it, and a
-	// refund priced afterwards would see no consumption and return the whole
-	// charge.
+	// Read before deleting the traffic row used to price a reseller refund.
 	used, usedKnown := a.usageBeforeDelete(email)
 	var needRestart bool
 	if user := session.GetLoginUser(c); user != nil && user.IsReseller {
-		needRestart, err = a.inboundService.DelInboundClientAllowHold(id, clientId)
+		needRestart, err = a.inboundService.DelInboundClientByEmailAllowHold(id, email)
+	} else if email != "" {
+		needRestart, err = a.inboundService.DelInboundClientByEmail(id, email)
 	} else {
-		needRestart, err = a.inboundService.DelInboundClient(id, clientId)
+		needRestart, err = a.inboundService.DelInboundClient(id, selector)
 	}
 	if err != nil {
 		jsonMsg(c, I18nWeb(c, "somethingWentWrong"), err)
@@ -1070,10 +1076,15 @@ func (a *InboundController) delInboundClient(c *gin.Context) {
 	}
 }
 
-// updateInboundClient updates a client's configuration in an inbound.
 func (a *InboundController) updateInboundClient(c *gin.Context) {
-	clientId := c.Param("clientId")
+	a.updateClient(c, c.Param("clientId"), false)
+}
 
+func (a *InboundController) updateInboundClientByEmail(c *gin.Context) {
+	a.updateClient(c, c.Query("email"), true)
+}
+
+func (a *InboundController) updateClient(c *gin.Context, selector string, byEmail bool) {
 	inbound := &model.Inbound{}
 	err := c.ShouldBind(inbound)
 	if err != nil {
@@ -1086,17 +1097,32 @@ func (a *InboundController) updateInboundClient(c *gin.Context) {
 		jsonMsg(c, I18nWeb(c, "pages.inbounds.notFound"), errNotOwned)
 		return
 	}
+	oldInbound, err := a.inboundService.GetInbound(inbound.Id)
+	if err != nil {
+		jsonMsg(c, I18nWeb(c, "pages.inbounds.notFound"), err)
+		return
+	}
+	oldEmail, err := a.inboundService.ResolveClientEmail(oldInbound, selector, byEmail)
+	if err != nil {
+		jsonMsg(c, I18nWeb(c, "somethingWentWrong"), err)
+		return
+	}
 	// Prices the edit and moves the balance by the delta. This also carries the
 	// ownership assertion for a reseller, which the grant check above cannot make:
 	// the inbound is shared, so holding it says nothing about who created THIS
 	// account. Inactive for an admin.
-	ticket, err := resellerService.PrepareClientUpdate(session.GetLoginUser(c), inbound, clientId)
+	ticket, err := resellerService.PrepareClientUpdate(session.GetLoginUser(c), inbound, oldEmail)
 	if err != nil {
 		jsonMsg(c, I18nWeb(c, "somethingWentWrong"), err)
 		return
 	}
 
-	needRestart, err := a.inboundService.UpdateInboundClient(inbound, clientId)
+	var needRestart bool
+	if oldEmail != "" {
+		needRestart, err = a.inboundService.UpdateInboundClientByEmail(inbound, oldEmail)
+	} else {
+		needRestart, err = a.inboundService.UpdateInboundClient(inbound, selector)
+	}
 	if err != nil {
 		if rerr := resellerService.Rollback(ticket); rerr != nil {
 			logger.Warning("rolling back a reseller charge whose client write failed: ", rerr)
@@ -1117,12 +1143,7 @@ func (a *InboundController) updateInboundClient(c *gin.Context) {
 	}
 	jsonMsg(c, I18nWeb(c, "pages.inbounds.toasts.inboundClientUpdateSuccess"), nil)
 
-	// The request body may not include protocol, so look it up from the DB.
-	if inbound.Protocol == "" {
-		if dbInbound, err := a.inboundService.GetInbound(inbound.Id); err == nil {
-			inbound.Protocol = dbInbound.Protocol
-		}
-	}
+	inbound.Protocol = oldInbound.Protocol
 
 	if inbound.Protocol == model.L2TP {
 		a.onL2tpClientChanged()
@@ -1995,41 +2016,12 @@ func (a *InboundController) checkIkev2Cert(c *gin.Context) {
 	jsonObj(c, map[string]string{"keyType": keyType, "warning": warning}, nil)
 }
 
-// delInboundClientByEmail deletes a client from an inbound by email address.
 func (a *InboundController) delInboundClientByEmail(c *gin.Context) {
-	inboundId, err := strconv.Atoi(c.Param("id"))
-	if err != nil {
-		jsonMsg(c, "Invalid inbound ID", err)
-		return
-	}
-
 	email := c.Param("email")
-	// This route carries `owns` on :id but no ownsClient, because for an admin the
-	// two are the same question. For a reseller they are not; see delInboundClient.
-	if !a.callerMayTouchClient(c, email) {
-		jsonMsg(c, I18nWeb(c, "pages.inbounds.notFound"), errNotOwned)
-		return
+	if email == "" {
+		email = c.Query("email")
 	}
-
-	used, usedKnown := a.usageBeforeDelete(email)
-	var needRestart bool
-	if user := session.GetLoginUser(c); user != nil && user.IsReseller {
-		needRestart, err = a.inboundService.DelInboundClientByEmailAllowHold(inboundId, email)
-	} else {
-		needRestart, err = a.inboundService.DelInboundClientByEmail(inboundId, email)
-	}
-	if err != nil {
-		jsonMsg(c, "Failed to delete client by email", err)
-		return
-	}
-	// After the delete, never before; see delInboundClient. The consumption it is
-	// priced against had to be read before, for the same reason.
-	a.refundDeletedClient(email, used, usedKnown)
-
-	jsonMsg(c, "Client deleted successfully", nil)
-	if needRestart {
-		a.xrayService.SetToNeedRestart()
-	}
+	a.deleteInboundClient(c, email, true)
 }
 
 // callerOwnsInbound reports whether the logged-in admin may act on this inbound.
@@ -2055,38 +2047,6 @@ func postedClientEmail(data *model.Inbound) string {
 		return ""
 	}
 	return settings.Clients[0].Email
-}
-
-// clientEmailOnInbound resolves a route's :clientId back to the account email that
-// both the ledger and every ownership check key on.
-//
-// The identity field is protocol-dependent (a UUID for vmess and vless, the
-// password for the PPP protocols, the email itself for shadowsocks, auth for
-// hysteria) and only the inbound service knows which one applies to a given
-// protocol. So this matches against all of them and trusts the answer only when
-// EXACTLY ONE client matches. That is not a shortcut: the service matches on one of
-// these same fields, so its match is always among these, and a unique match here is
-// therefore necessarily its match. Anything ambiguous or absent resolves to "",
-// which every caller reads as a refusal.
-func (a *InboundController) clientEmailOnInbound(inbound *model.Inbound, clientId string) string {
-	if inbound == nil || clientId == "" {
-		return ""
-	}
-	clients, err := a.inboundService.GetClients(inbound)
-	if err != nil {
-		return ""
-	}
-	found := ""
-	for _, cl := range clients {
-		if cl.ID != clientId && cl.Password != clientId && cl.Email != clientId && cl.Auth != clientId {
-			continue
-		}
-		if found != "" && found != cl.Email {
-			return "" // two clients answer to this id; refuse rather than guess
-		}
-		found = cl.Email
-	}
-	return found
 }
 
 // callerMayTouchClient is requireClientAccess's question for the routes whose target

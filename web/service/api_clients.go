@@ -252,15 +252,14 @@ func (s *ApiClientService) Update(email string, patch map[string]any) (model.Pro
 	}
 	updated.Email = email
 
-	clientId := clientIdentity(ib.Protocol, *existing)
 	settingsBytes, err := json.Marshal(map[string][]model.Client{"clients": {updated}})
 	if err != nil {
 		return ib.Protocol, false, err
 	}
-	needRestart, err := s.Inbound.UpdateInboundClient(&model.Inbound{
+	needRestart, err := s.Inbound.UpdateInboundClientByEmail(&model.Inbound{
 		Id:       ib.Id,
 		Settings: string(settingsBytes),
-	}, clientId)
+	}, existing.Email)
 	return ib.Protocol, needRestart, err
 }
 

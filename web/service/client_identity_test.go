@@ -13,18 +13,8 @@ import (
 	"github.com/mhsanaei/3x-ui/v2/xray"
 )
 
-// A client's IDENTITY is the value the browser puts in the URL of
-// /panel/api/inbounds/updateClient/:clientId and /:id/delClient/:clientId. It is not
-// stored anywhere: both ends recompute it from the protocol, which is why the two
-// ends can silently disagree.
-//
-// They did. The switch was copy-pasted into five Go functions and two templates, and
-// openconnect/sstp/ikev2 were only ever added to some of them: the browser keyed an
-// edit on the client's password while the backend looked the account up by id, so
-// every edit of an IKEv2/SSTP/OpenConnect client failed with "empty client ID" and
-// every delete removed nobody while reporting success.
-//
-// These tests pin the contract on both sides of the wire.
+// The legacy routes use a protocol-specific client ID. The browser still uses
+// that contract for records without a panel email.
 
 func TestClientIdentityKeyPerProtocol(t *testing.T) {
 	cases := map[model.Protocol]string{
@@ -217,10 +207,7 @@ func seedClientStats(t *testing.T, inboundId int, emails ...string) {
 	}
 }
 
-// The regression: an edit addressed by the identity the BROWSER computes must find
-// the account. Before the fix this passed for l2tp/pptp/openvpn/trojan and failed
-// for openconnect/sstp/ikev2 with "empty client ID".
-func TestUpdateInboundClientFindsClientByBrowserIdentity(t *testing.T) {
+func TestUpdateInboundClientFindsClientByLegacyIdentity(t *testing.T) {
 	for _, protocol := range []model.Protocol{
 		model.IKEV2, model.SSTP, model.OPENCONNECT,
 		model.L2TP, model.PPTP, model.OPENVPN, model.Trojan,
@@ -309,7 +296,7 @@ func TestDelInboundClientRejectsAnIdentityItCannotFind(t *testing.T) {
 		t.Errorf("failed delete still mutated the inbound: %v", emails)
 	}
 
-	// The identity the browser sends does delete.
+	// A unique legacy ID still resolves the account.
 	if _, err := s.DelInboundClient(inbound.Id, "password-1"); err != nil {
 		t.Fatalf("DelInboundClient by password: %v", err)
 	}
@@ -347,12 +334,131 @@ func TestDelInboundClientSurvivesAClientMissingTheIdentityField(t *testing.T) {
 	}
 }
 
-// The by-email helpers (the enable toggle, the traffic/expiry/IP-limit resets) look
-// the account up themselves and then hand the id to UpdateInboundClient. They carried
-// their own copy of the identity switch, and it was the most out-of-date of the lot:
-// it listed only trojan/l2tp/pptp, so OpenVPN was already broken here before IKEv2
-// and friends were ever added. Both ends read clientIdentity() now, so this pins that
-// they still agree.
+func TestSingleClientOperationsWithSharedCredential(t *testing.T) {
+	for _, protocol := range []model.Protocol{model.OPENVPN, model.OPENCONNECT, model.L2TP, model.PPTP, model.SSTP, model.IKEV2, model.Trojan, model.NAIVE} {
+		t.Run(string(protocol), func(t *testing.T) {
+			s := newInboundDB(t)
+			db := database.GetDB()
+			inbound := &model.Inbound{
+				UserId: 1, Tag: "shared-credential", Port: 11003, Protocol: protocol,
+				Settings: clientSettings(
+					identityClient("first-login", "shared", "first"),
+					identityClient("second-login", "shared", "second"),
+				),
+			}
+			if err := db.Create(inbound).Error; err != nil {
+				t.Fatal(err)
+			}
+			seedClientStats(t, inbound.Id, "first", "second")
+
+			edited := identityClient("second-login", "shared", "renamed-second")
+			edited["limitIp"] = 4
+			payload := &model.Inbound{Id: inbound.Id, Settings: clientSettings(edited)}
+			if _, err := s.UpdateInboundClient(payload, "shared"); err == nil {
+				t.Fatal("ambiguous legacy edit succeeded")
+			}
+			if _, err := s.DelInboundClient(inbound.Id, "shared"); err == nil {
+				t.Fatal("ambiguous legacy delete succeeded")
+			}
+			if emails := emailsInSettings(t, s, inbound.Id); strings.Join(emails, ",") != "first,second" {
+				t.Fatalf("refused operations changed accounts: %v", emails)
+			}
+
+			if _, err := s.UpdateInboundClientByEmail(payload, " SECOND "); err != nil {
+				t.Fatalf("edit by original email: %v", err)
+			}
+			if _, err := s.ResetClientIpLimitByEmail("renamed-second", 7); err != nil {
+				t.Fatalf("set IP limit by email: %v", err)
+			}
+			firstTraffic, first, err := s.GetClientByEmail("first")
+			if err != nil || first == nil || firstTraffic == nil || first.LimitIP != 0 || first.Password != "shared" {
+				t.Fatalf("edit affected sibling: client=%+v traffic=%+v err=%v", first, firstTraffic, err)
+			}
+			secondTraffic, second, err := s.GetClientByEmail("renamed-second")
+			if err != nil || second == nil || secondTraffic == nil || second.LimitIP != 7 || second.Password != "shared" {
+				t.Fatalf("edit did not update target: client=%+v traffic=%+v err=%v", second, secondTraffic, err)
+			}
+
+			if _, err := s.DelInboundClientByEmail(inbound.Id, " RENAMED-SECOND "); err != nil {
+				t.Fatalf("delete by email: %v", err)
+			}
+			if emails := emailsInSettings(t, s, inbound.Id); strings.Join(emails, ",") != "first" {
+				t.Fatalf("wrong accounts after delete: %v", emails)
+			}
+			var trafficEmails []string
+			if err := db.Model(&xray.ClientTraffic{}).Where("inbound_id = ?", inbound.Id).Pluck("email", &trafficEmails).Error; err != nil {
+				t.Fatal(err)
+			}
+			if strings.Join(trafficEmails, ",") != "first" {
+				t.Fatalf("wrong traffic rows after delete: %v", trafficEmails)
+			}
+		})
+	}
+}
+
+func TestSingleClientDeletionRollsBackOnSettingsWriteFailure(t *testing.T) {
+	s := newInboundDB(t)
+	db := database.GetDB()
+	inbound := &model.Inbound{
+		UserId: 1, Tag: "transactional-delete", Port: 11004, Protocol: model.OPENVPN,
+		Settings: clientSettings(
+			identityClient("first-login", "shared", "first"),
+			identityClient("second-login", "shared", "second"),
+		),
+	}
+	if err := db.Create(inbound).Error; err != nil {
+		t.Fatal(err)
+	}
+	seedClientStats(t, inbound.Id, "first", "second")
+	if err := db.Create(&model.InboundClientIps{ClientEmail: "second", Ips: "[]"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE TRIGGER reject_settings_update BEFORE UPDATE OF settings ON inbounds
+		BEGIN SELECT RAISE(ABORT, 'settings write rejected'); END`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DelInboundClientByEmail(inbound.Id, "second"); err == nil {
+		t.Fatal("delete succeeded despite the rejected settings write")
+	}
+	if emails := emailsInSettings(t, s, inbound.Id); strings.Join(emails, ",") != "first,second" {
+		t.Fatalf("accounts changed despite rollback: %v", emails)
+	}
+	if err := db.Where("inbound_id = ? AND email = ?", inbound.Id, "second").Take(&xray.ClientTraffic{}).Error; err != nil {
+		t.Fatalf("traffic row was removed despite rollback: %v", err)
+	}
+	if err := db.Where("client_email = ?", "second").Take(&model.InboundClientIps{}).Error; err != nil {
+		t.Fatalf("IP row was removed despite rollback: %v", err)
+	}
+}
+
+func TestSingleClientEditRejectsTrafficOwnedByAnotherInbound(t *testing.T) {
+	s := newInboundDB(t)
+	db := database.GetDB()
+	first := seedPlainInbound(t, 11006, "duplicate-label")
+	second := &model.Inbound{
+		UserId: 1, Tag: "imported-inbound", Port: 11007, Protocol: model.OPENVPN,
+		Settings: clientSettings(identityClient("vpn-login", "password", "duplicate-label")),
+	}
+	if err := db.Create(second).Error; err != nil {
+		t.Fatal(err)
+	}
+	payload := &model.Inbound{
+		Id:       second.Id,
+		Settings: clientSettings(identityClient("vpn-login", "password", "new-label")),
+	}
+	if _, err := s.UpdateInboundClientByEmail(payload, "duplicate-label"); err == nil {
+		t.Fatal("edit succeeded despite a traffic row on another inbound")
+	}
+	if emails := emailsInSettings(t, s, second.Id); strings.Join(emails, ",") != "duplicate-label" {
+		t.Fatalf("refused edit changed settings: %v", emails)
+	}
+	if err := db.Where("inbound_id = ? AND email = ?", first.Id, "duplicate-label").Take(&xray.ClientTraffic{}).Error; err != nil {
+		t.Fatalf("refused edit changed the other inbound's traffic: %v", err)
+	}
+}
+
+// The by-email helpers must update the account even when the protocol-specific
+// ID is stored in a different field.
 func TestToggleClientEnableByEmailFindsPasswordKeyedClients(t *testing.T) {
 	// VPN protocols only. Enabling a client pushes it to the live Xray, and
 	// XrayAPI.AddUser bails out at its `default:` for anything that is not a native

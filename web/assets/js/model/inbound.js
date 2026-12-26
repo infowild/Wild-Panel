@@ -25,18 +25,10 @@ const Protocols = {
     SSH: 'ssh',
 };
 
-// The panel-wide client identity: the value that goes in the URL of
-// /panel/api/inbounds/updateClient/:clientId and /:id/delClient/:clientId.
-//
-// This MUST stay in lockstep with clientIdentityKey() in web/service/inbound.go. It
-// lives here, once, because the two template-local copies of this switch are exactly
-// how it drifted last time: openconnect/sstp/ikev2 were added to the browser's list
-// and not to the backend's, so an edit was keyed on the password while the server
-// looked the account up by id, and every edit came back "empty client ID".
+// The legacy client ID for records without a panel email. Keep this in sync
+// with clientIdentityKey() in web/service/inbound.go.
 function getClientIdentity(protocol, client) {
     switch (protocol) {
-        // Username+password VPN protocols: the password is the key, because the
-        // username is the field operators actually rename.
         case Protocols.TROJAN:
         case Protocols.L2TP:
         case Protocols.PPTP:

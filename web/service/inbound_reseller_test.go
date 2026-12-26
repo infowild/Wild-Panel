@@ -487,6 +487,27 @@ func TestDelDepletedClientsScopedSparesOtherPeoplesAccounts(t *testing.T) {
 	}
 }
 
+func TestDelDepletedClientsKeepsFullAccountName(t *testing.T) {
+	svc := newInboundDB(t)
+	db := database.GetDB()
+	inbound := seedPlainInbound(t, 41006, "first", "second", "first,second")
+	if err := db.Model(&xray.ClientTraffic{}).Where("email = ?", "first,second").
+		Updates(map[string]any{"total": 100, "up": 100}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	deleted, err := svc.DelDepletedClientsScoped(inbound.Id, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deleted) != 1 || deleted[0] != "first,second" {
+		t.Fatalf("deleted %v, want the one depleted account", deleted)
+	}
+	if emails := emailsInSettings(t, svc, inbound.Id); len(emails) != 2 || emails[0] != "first" || emails[1] != "second" {
+		t.Fatalf("remaining accounts: %v", emails)
+	}
+}
+
 // Emptying a reseller's last account must not take the inbound with it: they own
 // accounts, the admin owns the inbound.
 func TestDelDepletedClientsScopedNeverDeletesTheInbound(t *testing.T) {
