@@ -89,14 +89,9 @@
           <a-switch v-model="client.enable" size="small" @change="switchEnableClient(record.id, client, $event)"></a-switch>
           {{ i18n "enable"}}
         </a-menu-item>
-        <a-menu-item v-if="isRemovable(record.id)">
-          <a-popconfirm @confirm="delClient(record.id,client,false)"
-            title='{{ i18n "pages.inbounds.deleteClientContent"}}'
-            :overlay-class-name="themeSwitcher.currentTheme"
-            ok-text='{{ i18n "delete"}}' ok-type="danger" cancel-text='{{ i18n "cancel"}}'>
-            <a-icon slot="icon" type="question-circle-o" :style="{ color: 'var(--error)' }"></a-icon>
-            <span :style="{ color: 'var(--error)' }"><a-icon type="delete"></a-icon> {{ i18n "delete"}}</span>
-          </a-popconfirm>
+        <a-menu-item v-if="isRemovable(record.id)" @click="delClient(record.id,client)">
+          <a-icon type="delete" :style="{ color: 'var(--error)' }"></a-icon>
+          <span :style="{ color: 'var(--error)' }">{{ i18n "delete"}}</span>
         </a-menu-item>
       </a-menu>
     </a-dropdown>

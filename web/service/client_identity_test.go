@@ -339,12 +339,13 @@ func TestSingleClientOperationsWithSharedCredential(t *testing.T) {
 		t.Run(string(protocol), func(t *testing.T) {
 			s := newInboundDB(t)
 			db := database.GetDB()
+			firstSettings := identityClient("first-login", "shared", "first")
+			firstSettings["tgId"] = ""
+			secondSettings := identityClient("second-login", "shared", "second")
+			secondSettings["tgId"] = "123456"
 			inbound := &model.Inbound{
 				UserId: 1, Tag: "shared-credential", Port: 11003, Protocol: protocol,
-				Settings: clientSettings(
-					identityClient("first-login", "shared", "first"),
-					identityClient("second-login", "shared", "second"),
-				),
+				Settings: clientSettings(firstSettings, secondSettings),
 			}
 			if err := db.Create(inbound).Error; err != nil {
 				t.Fatal(err)
@@ -352,6 +353,7 @@ func TestSingleClientOperationsWithSharedCredential(t *testing.T) {
 			seedClientStats(t, inbound.Id, "first", "second")
 
 			edited := identityClient("second-login", "shared", "renamed-second")
+			edited["tgId"] = "123456"
 			edited["limitIp"] = 4
 			payload := &model.Inbound{Id: inbound.Id, Settings: clientSettings(edited)}
 			if _, err := s.UpdateInboundClient(payload, "shared"); err == nil {
@@ -396,7 +398,7 @@ func TestSingleClientOperationsWithSharedCredential(t *testing.T) {
 	}
 }
 
-func TestSingleClientDeletionRollsBackOnSettingsWriteFailure(t *testing.T) {
+func TestSingleClientDeletionRollsBackOnIPCleanupFailure(t *testing.T) {
 	s := newInboundDB(t)
 	db := database.GetDB()
 	inbound := &model.Inbound{
@@ -413,12 +415,12 @@ func TestSingleClientDeletionRollsBackOnSettingsWriteFailure(t *testing.T) {
 	if err := db.Create(&model.InboundClientIps{ClientEmail: "second", Ips: "[]"}).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec(`CREATE TRIGGER reject_settings_update BEFORE UPDATE OF settings ON inbounds
-		BEGIN SELECT RAISE(ABORT, 'settings write rejected'); END`).Error; err != nil {
+	if err := db.Exec(`CREATE TRIGGER reject_ip_delete BEFORE DELETE ON inbound_client_ips
+		BEGIN SELECT RAISE(ABORT, 'IP cleanup rejected'); END`).Error; err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.DelInboundClientByEmail(inbound.Id, "second"); err == nil {
-		t.Fatal("delete succeeded despite the rejected settings write")
+		t.Fatal("delete succeeded despite the rejected IP cleanup")
 	}
 	if emails := emailsInSettings(t, s, inbound.Id); strings.Join(emails, ",") != "first,second" {
 		t.Fatalf("accounts changed despite rollback: %v", emails)
@@ -428,6 +430,80 @@ func TestSingleClientDeletionRollsBackOnSettingsWriteFailure(t *testing.T) {
 	}
 	if err := db.Where("client_email = ?", "second").Take(&model.InboundClientIps{}).Error; err != nil {
 		t.Fatalf("IP row was removed despite rollback: %v", err)
+	}
+}
+
+func TestSingleClientDeletionAcceptsLegacySettingsWithoutTraffic(t *testing.T) {
+	s := newInboundDB(t)
+	db := database.GetDB()
+	keep := identityClient("keep-login", "shared", "keep")
+	keep["tgId"] = ""
+	remove := identityClient("remove-login", "shared", "remove+tag")
+	remove["tgId"] = "123456"
+	inbound := &model.Inbound{
+		UserId: 1, Tag: "restored-openvpn", Port: 11008, Protocol: model.OPENVPN,
+		Settings: clientSettings(keep, remove),
+	}
+	if err := db.Create(inbound).Error; err != nil {
+		t.Fatal(err)
+	}
+	seedClientStats(t, inbound.Id, "keep")
+	for _, email := range []string{"keep", "remove+tag"} {
+		if err := db.Create(&model.InboundClientIps{ClientEmail: email, Ips: "[]"}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.DelInboundClientByEmail(inbound.Id, "remove+tag"); err != nil {
+		t.Fatalf("delete restored client without traffic: %v", err)
+	}
+	stored, err := s.GetInbound(inbound.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var settings struct {
+		Clients []map[string]any `json:"clients"`
+	}
+	if err := json.Unmarshal([]byte(stored.Settings), &settings); err != nil {
+		t.Fatal(err)
+	}
+	if len(settings.Clients) != 1 || settings.Clients[0]["email"] != "keep" || settings.Clients[0]["tgId"] != "" {
+		t.Fatalf("delete altered the other account: %v", settings.Clients)
+	}
+	var ipEmails []string
+	if err := db.Model(&model.InboundClientIps{}).Pluck("client_email", &ipEmails).Error; err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(ipEmails, ",") != "keep" {
+		t.Fatalf("wrong saved IP rows after delete: %v", ipEmails)
+	}
+	if _, err := s.DelInboundClientByEmail(inbound.Id, "keep"); err != nil {
+		t.Fatalf("delete the last OpenVPN account: %v", err)
+	}
+	stored, err = s.GetInbound(inbound.Id)
+	if err != nil || !strings.Contains(stored.Settings, `"clients": []`) {
+		t.Fatalf("OpenVPN inbound did not retain an empty account list: %v (err=%v)", stored, err)
+	}
+}
+
+func TestSingleClientDeletionWithXrayStopped(t *testing.T) {
+	s := newInboundDB(t)
+	db := database.GetDB()
+	active := identityClient("remove-id", "password", "remove")
+	active["enable"] = true
+	inbound := &model.Inbound{
+		UserId: 1, Tag: "stopped-xray", Port: 11009, Protocol: model.VMESS,
+		Settings: clientSettings(active, identityClient("keep-id", "password", "keep")),
+	}
+	if err := db.Create(inbound).Error; err != nil {
+		t.Fatal(err)
+	}
+	seedClientStats(t, inbound.Id, "remove", "keep")
+	restart, err := s.DelInboundClientByEmail(inbound.Id, "remove")
+	if err != nil || !restart {
+		t.Fatalf("delete with Xray stopped = %t, %v", restart, err)
+	}
+	if emails := emailsInSettings(t, s, inbound.Id); strings.Join(emails, ",") != "keep" {
+		t.Fatalf("wrong accounts after delete: %v", emails)
 	}
 }
 

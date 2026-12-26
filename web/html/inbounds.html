@@ -2418,7 +2418,7 @@
           onOk: () => this.submit('/panel/api/inbounds/del/' + dbInboundId),
         });
       },
-      delClient(dbInboundId, client, confirmation = true) {
+      delClient(dbInboundId, client) {
         if (!PERMS.deleteClient) return;
         const dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
         if (!dbInbound) return;
@@ -2428,18 +2428,15 @@
         const url = email
           ? `/panel/api/inbounds/${dbInboundId}/delClientByEmail?email=${encodeURIComponent(email)}`
           : `/panel/api/inbounds/${dbInboundId}/delClient/${encodeURIComponent(clientId)}`;
-        if (confirmation) {
-          this.$confirm({
-            title: '{{ i18n "pages.inbounds.deleteClient"}}' + ' ' + client.email,
-            content: '{{ i18n "pages.inbounds.deleteClientContent"}}',
-            class: themeSwitcher.currentTheme,
-            okText: '{{ i18n "delete"}}',
-            cancelText: '{{ i18n "cancel"}}',
-            onOk: () => this.submit(url),
-          });
-        } else {
-          this.submit(url);
-        }
+        this.$confirm({
+          title: '{{ i18n "pages.inbounds.deleteClient"}}' + ' ' + client.email,
+          content: '{{ i18n "pages.inbounds.deleteClientContent"}}',
+          class: themeSwitcher.currentTheme,
+          okText: '{{ i18n "delete"}}',
+          okType: 'danger',
+          cancelText: '{{ i18n "cancel"}}',
+          onOk: () => this.submit(url),
+        });
       },
       getSubGroupClients(dbInbounds, currentClient) {
         const response = {
@@ -2891,14 +2888,11 @@
       },
       isRemovable(dbInboundId) {
         if (!PERMS.deleteClient) return false;
-        const clients = this.getInboundClients(this.dbInbounds.find(row => row.id === dbInboundId)) || [];
-        // Admins must leave at least one client on the inbound (Xray will not
-        // keep an empty clients list). A reseller's table is already scoped to
-        // accounts they created, so that "last visible row" is usually NOT the
-        // last client on the inbound — hiding delete here made them unable to
-        // remove a single account they sold. The API still refuses a delete that
-        // would empty the whole inbound.
-        if (RESELLER.isReseller) return clients.length > 0;
+        const inbound = this.dbInbounds.find(row => row.id === dbInboundId);
+        if (!inbound) return false;
+        const clients = this.getInboundClients(inbound) || [];
+        const canEmpty = [Protocols.OPENVPN, Protocols.WGC, Protocols.AWG].includes(inbound.protocol);
+        if (RESELLER.isReseller || canEmpty) return clients.length > 0;
         return clients.length > 1;
       },
       inboundLinks(dbInboundId) {

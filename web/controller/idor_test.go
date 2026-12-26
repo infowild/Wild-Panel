@@ -416,8 +416,8 @@ func newResellerFixture(t *testing.T) *resellerFixture {
 	saraEmail := "sara-client"
 	if err := db.Model(model.Inbound{}).Where("id = ?", f.aliInbound.Id).
 		Update("settings", `{"clients":[`+
-			`{"id":"ali-uuid","email":"ali-client","enable":true,"totalGB":0},`+
-			`{"id":"sara-uuid","email":"sara-client","enable":false,"totalGB":10737418240}]}`).
+			`{"id":"ali-uuid","email":"ali-client","enable":true,"totalGB":0,"tgId":""},`+
+			`{"id":"sara-uuid","email":"sara-client","enable":false,"totalGB":10737418240,"tgId":"123456"}]}`).
 		Error; err != nil {
 		t.Fatalf("seed shared inbound: %v", err)
 	}

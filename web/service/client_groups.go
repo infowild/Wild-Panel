@@ -755,21 +755,26 @@ func adjustGroupBaselinesForRemovedTraffic(tx *gorm.DB, emails []string) error {
 	}
 
 	for name, d := range byGroup {
-		if d.Up == 0 && d.Down == 0 {
-			continue
+		if err := adjustGroupBaseline(tx, name, d.Up, d.Down); err != nil {
+			return err
 		}
-		res := tx.Model(&model.ClientGroup{}).Where("name = ?", name).Updates(map[string]any{
-			"reset_up":   gorm.Expr("reset_up - ?", d.Up),
-			"reset_down": gorm.Expr("reset_down - ?", d.Down),
-		})
-		if res.Error != nil {
-			return res.Error
-		}
-		if res.RowsAffected == 0 {
-			if err := tx.Create(&model.ClientGroup{Name: name, ResetUp: -d.Up, ResetDown: -d.Down}).Error; err != nil {
-				return err
-			}
-		}
+	}
+	return nil
+}
+
+func adjustGroupBaseline(tx *gorm.DB, name string, up, down int64) error {
+	if name == "" || up == 0 && down == 0 {
+		return nil
+	}
+	result := tx.Model(&model.ClientGroup{}).Where("name = ?", name).Updates(map[string]any{
+		"reset_up":   gorm.Expr("reset_up - ?", up),
+		"reset_down": gorm.Expr("reset_down - ?", down),
+	})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return tx.Create(&model.ClientGroup{Name: name, ResetUp: -up, ResetDown: -down}).Error
 	}
 	return nil
 }
